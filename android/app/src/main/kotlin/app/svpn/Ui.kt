@@ -152,3 +152,98 @@ fun Activity.row(vararg views: View) = LinearLayout(this).apply {
     orientation = LinearLayout.HORIZONTAL
     views.forEach { addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(18) }) }
 }
+
+/** A messaging service's look in our app: our own colours and icons, loosely like the real apps (not
+ *  their logos). `bg*` is the chat background, `mine*` / `other*` the message bubbles. */
+enum class Svc(
+    val id: Int, val title: String, val icon: Int, val bar: Int, val accent: Int,
+    private val mineLight: Long, private val mineDark: Long, val mineTextWhite: Boolean,
+    private val otherLight: Long, private val otherDark: Long, private val bgLight: Long, private val bgDark: Long,
+) {
+    WHATSAPP(T.SERVICE_WHATSAPP, "WhatsApp", R.drawable.ic_svc_whatsapp, 0xFF008069.toInt(), 0xFF25D366.toInt(),
+        0xFFD9FDD3, 0xFF005C4B, false, 0xFFFFFFFF, 0xFF202C33, 0xFFEFEAE2, 0xFF0B141A),
+    SIGNAL(T.SERVICE_SIGNAL, "Signal", R.drawable.ic_svc_signal, 0xFF3A76F0.toInt(), 0xFF3A76F0.toInt(),
+        0xFF3A76F0, 0xFF3A76F0, true, 0xFFE9E9EB, 0xFF2A2A2D, 0xFFFFFFFF, 0xFF121212);
+
+    fun mine(dark: Boolean) = (if (dark) mineDark else mineLight).toInt()
+    fun other(dark: Boolean) = (if (dark) otherDark else otherLight).toInt()
+    fun bg(dark: Boolean) = (if (dark) bgDark else bgLight).toInt()
+
+    companion object {
+        fun of(id: Int) = entries.firstOrNull { it.id == id } ?: WHATSAPP
+    }
+}
+
+fun android.content.Context.isDark() =
+    (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+
+/** Text colour that reads on the app's own background (light or dark). */
+fun android.content.Context.textColor() = if (isDark()) 0xFFECECEC.toInt() else 0xFF111111.toInt()
+fun android.content.Context.greyText() = if (isDark()) 0xFF9AA0A6.toInt() else 0xFF667781.toInt()
+/** A raised surface on the app's background (tiles, the message box). */
+fun android.content.Context.surface() = if (isDark()) 0xFF2A2C2F.toInt() else 0xFFF0F2F5.toInt()
+
+fun Activity.rounded(color: Int, radiusDp: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radiusDp).toFloat() }
+
+/** A round avatar with the name's first letter. */
+fun Activity.avatar(name: String, color: Int, sizeDp: Int = 46) = TextView(this).apply {
+    text = name.trim().firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?"
+    setTextColor(0xFFFFFFFF.toInt())
+    textSize = 18f
+    gravity = android.view.Gravity.CENTER
+    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+    layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+}
+
+/** A small round count ("3") in `color`. */
+fun Activity.badge(color: Int) = TextView(this).apply {
+    setTextColor(0xFFFFFFFF.toInt())
+    textSize = 12f
+    gravity = android.view.Gravity.CENTER
+    minWidth = dp(22)
+    setPadding(dp(6), dp(1), dp(6), dp(1))
+    background = rounded(color, 11)
+}
+
+/** A coloured bar with a bold white title and optional views on the right (like the apps' top bars). */
+fun Activity.header(color: Int, title: String, vararg actions: View) = LinearLayout(this).apply {
+    orientation = LinearLayout.HORIZONTAL
+    gravity = android.view.Gravity.CENTER_VERTICAL
+    setBackgroundColor(color)
+    addView(TextView(context).apply {
+        text = title
+        setTextColor(0xFFFFFFFF.toInt())
+        textSize = 20f
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+    }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    actions.forEach { addView(it) }
+}
+
+/** Like `show`, for screens with a coloured header: the header reaches under the status bar, the body
+ *  keeps clear of the navigation bar and keyboard. */
+fun Activity.showWithHeader(header: View, body: View, bodyBg: Int? = null) {
+    val root = vbox(header, body.also { it.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) })
+    bodyBg?.let { body.setBackgroundColor(it) }
+    val pad = dp(12)
+    root.setOnApplyWindowInsetsListener { _, insets ->
+        val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+        header.setPadding(i.left + pad, i.top + pad, i.right + pad, pad)
+        body.setPadding(i.left, 0, i.right, i.bottom)
+        WindowInsets.CONSUMED
+    }
+    setContentView(root)
+}
+
+/** "14:05" today, "26.11" this year, "26.11.2025" before. */
+fun shortTime(ts: Long, now: Long = System.currentTimeMillis() / 1000): String {
+    val tz = java.util.TimeZone.getDefault()
+    val day = { t: Long -> java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.ROOT).apply { timeZone = tz }.format(java.util.Date(t * 1000)) }
+    val f = when {
+        day(ts) == day(now) -> "HH:mm"
+        day(ts).take(4) == day(now).take(4) -> "dd.MM"
+        else -> "dd.MM.yyyy"
+    }
+    return java.text.SimpleDateFormat(f, java.util.Locale.ROOT).apply { timeZone = tz }.format(java.util.Date(ts * 1000))
+}

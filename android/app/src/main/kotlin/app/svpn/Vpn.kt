@@ -98,11 +98,16 @@ object Vpn {
             .parseAllowedIPs("0.0.0.0/0, ::/0")
             .build()
         backend(ctx).setState(tunnel, Tunnel.State.UP, Config.Builder().setInterface(iface).addPeer(peer).build())
+        AppUsage.tunnelStarted()
     }
 
     fun down(ctx: Context) {
+        runCatching { AppUsage.take(ctx) } // keep what this tunnel counted per app
         backend(ctx).setState(tunnel, Tunnel.State.DOWN, null)
     }
+
+    /** Bytes per app through the running tunnel ("uid:rx:tx;…"), or null when down. */
+    fun appUsage(ctx: Context): String? = if (!isUp) null else backend(ctx).appUsage
 
     /** (rx, tx) bytes of the tunnel, or null when down. */
     fun stats(ctx: Context): Pair<Long, Long>? =

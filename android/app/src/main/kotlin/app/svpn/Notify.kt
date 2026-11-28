@@ -24,7 +24,7 @@ object Notify {
         val (channel, channelName) = if (m.service == T.SERVICE_SIGNAL) "signal" to "Signal messages" else "whatsapp" to "WhatsApp messages"
         nm(ctx).createNotificationChannel(NotificationChannel(channel, channelName, NotificationManager.IMPORTANCE_HIGH))
         val body = m.preview.ifEmpty { "[${T.KIND_NAMES.getOrElse(m.kind) { "media" }}]" }
-        val open = Intent(ctx, ChatActivity::class.java).putExtra("chat", m.chat).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val open = Intent(ctx, ChatActivity::class.java).putExtra("chat", m.chat).putExtra("fetch", true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val n = Notification.Builder(ctx, channel)
             .setSmallIcon(R.drawable.ic_notify)
             .setContentTitle(m.chatName)

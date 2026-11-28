@@ -353,8 +353,10 @@ class App : Application() {
         throw WireException("fetch incomplete, try again")
     }
 
-    /** SEND a text; the server's reply lets us append the record locally (no echo over the air). */
-    fun send(c: PChat, text: String) {
+    /** SEND a text; the server's reply lets us append the record locally (no echo over the air).
+     *  Returns false if it couldn't be appended because the chat has newer messages than we have:
+     *  then a FETCH brings those and our own message. */
+    fun send(c: PChat, text: String): Boolean {
         val cid = prefs.getLong("client_id", 0) + 1
         prefs.edit().putLong("client_id", cid).commit()
         val cursor = c.pos.seq
@@ -373,12 +375,11 @@ class App : Application() {
             }
             err?.let { throw WireException(it) }
             sent?.let { (seq, prev, ts) ->
-                if (prev == c.pos.seq) {
-                    val b = Buf()
-                    ChatPos(c.pos.seq, c.pos.ts, c.pos.senders).encode(Record.Msg(seq, 0, ts, T.KIND_TEXT, text, 0), b)
-                    store.append(c, b.toBytes())
-                }
-                return
+                if (prev != c.pos.seq) return false
+                val b = Buf()
+                ChatPos(c.pos.seq, c.pos.ts, c.pos.senders).encode(Record.Msg(seq, 0, ts, T.KIND_TEXT, text, 0), b)
+                store.append(c, b.toBytes())
+                return true
             }
         }
         throw noAnswer()
@@ -447,17 +448,21 @@ class App : Application() {
         throw noAnswer()
     }
 
-    /** Has the bell turned this chat's notifications off? */
-    fun muted(c: PChat) = prefs.getBoolean("muted_${c.idx}", false)
+    /** This chat's setting: 0 = notifications on, 1 = muted (the bell), 2 = ignored (no notifications,
+     *  left out of Check: spam groups). */
+    fun chatMode(c: PChat) = prefs.getInt("chat_mode_${c.idx}", if (prefs.getBoolean("muted_${c.idx}", false)) 1 else 0)
+    fun muted(c: PChat) = chatMode(c) >= 1
+    fun ignored(c: PChat) = chatMode(c) == 2
 
-    /** MUTE: the bell. The server keeps it, so muted chats don't send notifications at all. */
-    fun mute(c: PChat, muted: Boolean) {
+    /** MUTE: the server keeps the setting, so muted chats don't notify and ignored ones aren't checked. */
+    fun mute(c: PChat, level: Int) {
         val cid = prefs.getLong("client_id", 0) + 1
         prefs.edit().putLong("client_id", cid).commit()
-        val q = Buf().u8(T.hdr(T.MUTE, 0)).uv(cid).uv(c.idx).u8(if (muted) 1 else 0).toBytes()
+        val q = Buf().u8(T.hdr(T.MUTE, 0)).uv(cid).uv(c.idx).u8(level).toBytes()
         repeat(3) {
             if (request(q) { r -> type(r) == T.ACK && Rd(r, 1).uv() == cid }) {
-                prefs.edit().putBoolean("muted_${c.idx}", muted).apply()
+                prefs.edit().putInt("chat_mode_${c.idx}", level).remove("muted_${c.idx}").apply()
+                if (level == 2) { c.unread = 0; saveUnread(c) }
                 return
             }
         }
@@ -473,6 +478,8 @@ class App : Application() {
     class Usage(
         val since: Long, val webDown: Long, val imgBefore: Long, val imgAfter: Long, val waBefore: Long, val waAfter: Long,
         val sites: List<SiteUse>,
+        /** Per app (its uid's low 16 bits): its biggest sites and their bytes. Empty from an older server. */
+        val appSites: Map<Int, List<Pair<String, Long>>> = emptyMap(),
     ) {
         val saved get() = (imgBefore - imgAfter).coerceAtLeast(0) + (waBefore - waAfter).coerceAtLeast(0)
     }
@@ -500,9 +507,25 @@ class App : Application() {
                             }
                             SiteUse(name, streams, kinds)
                         }
-                        u = Usage(t[0], t[1], t[2], t[3], t[4], t[5], sites)
+                        u = Usage(t[0], t[1], t[2], t[3], t[4], t[5], sites, AppUsage.parseAppSites(rd))
                     }
                 }) return u!!
+        }
+        throw noAnswer()
+    }
+
+    /** STATUS: is HTTPS shrinking working, as the server sees it? null from an older server. */
+    fun status(): HttpsStatus? {
+        val q = Buf().u8(T.hdr(T.STATUS, 0)).toBytes()
+        var s: HttpsStatus? = null
+        repeat(3) {
+            if (request(q) { r ->
+                    when (type(r)) {
+                        T.STATUS_REPLY -> { s = HttpsStatus.parse(r.copyOfRange(1, r.size)); true }
+                        T.ERR -> true // an older server doesn't know STATUS
+                        else -> false
+                    }
+                }) return s
         }
         throw noAnswer()
     }

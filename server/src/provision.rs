@@ -77,6 +77,7 @@ fn new_keys(data: &Path) -> Result<String> {
     let mut psk = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut psk);
     Keys::create(&data.join("keys.bin"), psk)?;
+    let _ = std::fs::remove_file(data.join(crate::app::REPLIES)); // the new phone's client_ids start over
 
     let server_pub = PublicKey::from(&wg_keys(&cfg)?.0);
     let mut b = vec![1u8]; // format version

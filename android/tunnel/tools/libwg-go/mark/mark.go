@@ -3,7 +3,8 @@
  * squeezeVPN addition (not in upstream wireguard-android).
  */
 
-// Package mark lets the server tell apart connections of apps whose traffic must stay untouched.
+// Package mark lets the server tell apart connections of apps whose traffic must stay untouched, and
+// counts the bytes each app sends and receives through the tunnel.
 package mark
 
 import (
@@ -13,13 +14,38 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-// Connections of apps whose traffic the server must leave untouched (no HTTPS decryption, no image
-// shrinking) leave the phone with this tunnel address instead of the interface's own; the server
-// relays everything from it as is. Replies to it are given back the interface address.
+// Connections leave the phone with a source address that tells the server about the app, at no extra
+// bytes: 10.9.X.Y for an app (uid & 0xFFFF = X*256+Y), 10.10.X.Y for an app whose traffic the server
+// must leave untouched (no HTTPS decryption, no image shrinking). When the app isn't known: the
+// interface's own address, or markAddr if untouched. Replies get the interface address back.
 var (
 	phoneAddr = [4]byte{10, 8, 0, 2}
 	markAddr  = [4]byte{10, 8, 0, 3}
 )
+
+const (
+	appNet   = 9  // 10.9.0.0/16: an app's connections
+	plainNet = 10 // 10.10.0.0/16: an untouched app's connections
+)
+
+// srcFor is the source address a connection leaves the phone with.
+func srcFor(uid int, plain bool) [4]byte {
+	switch {
+	case uid < 0 && plain:
+		return markAddr
+	case uid < 0:
+		return phoneAddr
+	case plain:
+		return [4]byte{10, plainNet, byte(uid >> 8), byte(uid)}
+	default:
+		return [4]byte{10, appNet, byte(uid >> 8), byte(uid)}
+	}
+}
+
+// ours is true for an address srcFor gives out (replies to it go back to the interface address).
+func ours(a [4]byte) bool {
+	return a == markAddr || a[0] == 10 && (a[1] == appNet || a[1] == plainNet)
+}
 
 const (
 	protoTCP = 6
@@ -35,12 +61,17 @@ type flowKey struct {
 }
 
 type flowState struct {
+	uid   int
 	plain bool
 	seen  time.Time
 }
 
-// LookupFunc says whether a new connection belongs to an app whose traffic stays untouched.
-type LookupFunc func(proto byte, src, dst [4]byte, sport, dport uint16) bool
+// Unknown is the uid that DNS, other protocols and failed lookups are counted under.
+const Unknown = -1
+
+// LookupFunc tells which app (uid, Unknown if not known) a new connection belongs to, and whether its
+// traffic stays untouched.
+type LookupFunc func(proto byte, src, dst [4]byte, sport, dport uint16) (uid int, plain bool)
 
 // Tun wraps the real tun device: it marks connections of "untouched" apps (see markAddr).
 type Tun struct {
@@ -51,11 +82,33 @@ type Tun struct {
 	mu        sync.Mutex
 	flows     map[flowKey]*flowState
 	lastSweep time.Time
+	usage     map[int]*[2]uint64 // uid -> bytes received, sent
 }
 
 // New wraps dev; lookup is asked once per new connection.
 func New(dev tun.Device, lookup LookupFunc) *Tun {
-	return &Tun{Device: dev, lookup: lookup, now: time.Now, flows: make(map[flowKey]*flowState)}
+	return &Tun{Device: dev, lookup: lookup, now: time.Now, flows: make(map[flowKey]*flowState), usage: make(map[int]*[2]uint64)}
+}
+
+// Usage returns the bytes each app (uid) received and sent since the tunnel started.
+func (m *Tun) Usage() map[int][2]uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int][2]uint64, len(m.usage))
+	for uid, c := range m.usage {
+		out[uid] = *c
+	}
+	return out
+}
+
+// count adds n bytes for uid (dir 0 = received, 1 = sent). Caller holds mu.
+func (m *Tun) count(uid, dir, n int) {
+	c := m.usage[uid]
+	if c == nil {
+		c = new([2]uint64)
+		m.usage[uid] = c
+	}
+	c[dir] += uint64(n)
 }
 
 func (m *Tun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
@@ -68,20 +121,26 @@ func (m *Tun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 
 func (m *Tun) Write(bufs [][]byte, offset int) (int, error) {
 	for _, b := range bufs {
-		incoming(b[offset:])
+		m.incoming(b[offset:])
 	}
 	return m.Device.Write(bufs, offset)
 }
 
-// outgoing (phone -> tunnel): rewrites the source of untouched flows to markAddr.
+// outgoing (phone -> tunnel): gives each connection its app's source address (see srcFor).
 func (m *Tun) outgoing(p []byte) {
 	proto, l4, ok := parse(p)
 	if !ok || [4]byte(p[12:16]) != phoneAddr {
+		m.mu.Lock()
+		m.count(Unknown, 1, len(p))
+		m.mu.Unlock()
 		return
 	}
 	sport, dport := be16(l4[0:]), be16(l4[2:])
 	if proto == protoUDP && dport == 53 {
-		return // DNS is never decrypted: no need to ask who sent it
+		m.mu.Lock()
+		m.count(Unknown, 1, len(p)) // DNS is never decrypted: no need to ask who sent it
+		m.mu.Unlock()
+		return
 	}
 	key := flowKey{proto: proto, sport: sport, dport: dport, dst: [4]byte(p[16:20])}
 	syn := proto == protoTCP && l4[13]&0x12 == 0x02 // SYN without ACK: a new connection
@@ -92,23 +151,42 @@ func (m *Tun) outgoing(p []byte) {
 	f := m.flows[key]
 	m.mu.Unlock()
 	if f == nil || syn {
-		f = &flowState{plain: m.lookup(proto, phoneAddr, key.dst, sport, dport)}
+		uid, plain := m.lookup(proto, phoneAddr, key.dst, sport, dport)
+		f = &flowState{uid: uid, plain: plain}
 		m.mu.Lock()
 		m.flows[key] = f
 		m.mu.Unlock()
 	}
 	f.seen = now
-	if f.plain {
-		setAddr(p, proto, l4, 12, markAddr)
+	m.mu.Lock()
+	m.count(f.uid, 1, len(p))
+	m.mu.Unlock()
+	if src := srcFor(f.uid, f.plain); src != phoneAddr {
+		setAddr(p, proto, l4, 12, src)
 	}
 }
 
-// incoming (tunnel -> phone): replies to markAddr go back to the interface address.
-func incoming(p []byte) {
+// incoming (tunnel -> phone): counts the reply for its flow's app, and gives replies to the app
+// addresses (see srcFor) the interface address back.
+func (m *Tun) incoming(p []byte) {
 	proto, l4, ok := parse(p)
-	if ok && [4]byte(p[16:20]) == markAddr {
-		setAddr(p, proto, l4, 16, phoneAddr)
+	uid := Unknown
+	if ok {
+		key := flowKey{proto: proto, sport: be16(l4[2:]), dport: be16(l4[0:]), dst: [4]byte(p[12:16])}
+		m.mu.Lock()
+		if f := m.flows[key]; f != nil {
+			uid = f.uid
+		}
+		m.count(uid, 0, len(p))
+		m.mu.Unlock()
+		if ours([4]byte(p[16:20])) {
+			setAddr(p, proto, l4, 16, phoneAddr)
+		}
+		return
 	}
+	m.mu.Lock()
+	m.count(uid, 0, len(p))
+	m.mu.Unlock()
 }
 
 // sweep forgets idle flows, at most every 30 s. Caller holds mu.

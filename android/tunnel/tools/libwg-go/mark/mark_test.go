@@ -117,9 +117,9 @@ func readAll(m *Tun, d *fakeDev) [][]byte {
 func TestUntouchedFlowsAreMarkedAndRepliesRestored(t *testing.T) {
 	asked := 0
 	d := &fakeDev{}
-	m := New(d, func(proto byte, src, dst [4]byte, sport, dport uint16) bool {
+	m := New(d, func(proto byte, src, dst [4]byte, sport, dport uint16) (int, bool) {
 		asked++
-		return dport == 443 // "untouched" app talks to 443, the browser to 8443
+		return 10000, dport == 443 // "untouched" app talks to 443, the browser to 8443
 	})
 	d.in = [][]byte{
 		packet(protoTCP, phoneAddr, site, 40000, 443, 0x02, ""),               // SYN, untouched app
@@ -132,7 +132,8 @@ func TestUntouchedFlowsAreMarkedAndRepliesRestored(t *testing.T) {
 	if asked != 3 {
 		t.Fatalf("lookup asked %d times, want 3 (once per new flow, never for DNS)", asked)
 	}
-	wantSrc := [][4]byte{markAddr, markAddr, phoneAddr, markAddr, phoneAddr}
+	app, plainApp := [4]byte{10, 9, 39, 16}, [4]byte{10, 10, 39, 16} // uid 10000 = 39*256+16
+	wantSrc := [][4]byte{plainApp, plainApp, app, plainApp, phoneAddr}
 	for i, p := range out {
 		if [4]byte(p[12:16]) != wantSrc[i] {
 			t.Fatalf("packet %d: source %v, want %v", i, p[12:16], wantSrc[i])
@@ -141,8 +142,8 @@ func TestUntouchedFlowsAreMarkedAndRepliesRestored(t *testing.T) {
 	}
 
 	// replies to the marked address get the interface address back
-	reply := packet(protoTCP, site, markAddr, 443, 40000, 0x12, "")
-	other := packet(protoTCP, site, phoneAddr, 8443, 40001, 0x12, "")
+	reply := packet(protoTCP, site, plainApp, 443, 40000, 0x12, "")
+	other := packet(protoTCP, site, app, 8443, 40001, 0x12, "")
 	m.Write([][]byte{reply, other}, 0)
 	for i, p := range d.written {
 		if [4]byte(p[16:20]) != phoneAddr {
@@ -157,7 +158,7 @@ func TestNewSynAsksAgainAndIdleFlowsAreForgotten(t *testing.T) {
 	plain := true
 	asked := 0
 	d := &fakeDev{}
-	m := New(d, func(byte, [4]byte, [4]byte, uint16, uint16) bool { asked++; return plain })
+	m := New(d, func(byte, [4]byte, [4]byte, uint16, uint16) (int, bool) { asked++; return Unknown, plain })
 	m.now = func() time.Time { return now }
 
 	d.in = [][]byte{packet(protoTCP, phoneAddr, site, 40000, 443, 0x02, "")}
@@ -179,7 +180,7 @@ func TestNewSynAsksAgainAndIdleFlowsAreForgotten(t *testing.T) {
 
 func TestOtherPacketsPassUntouched(t *testing.T) {
 	d := &fakeDev{}
-	m := New(d, func(byte, [4]byte, [4]byte, uint16, uint16) bool { return true })
+	m := New(d, func(byte, [4]byte, [4]byte, uint16, uint16) (int, bool) { return Unknown, true })
 	icmp := packet(protoUDP, phoneAddr, site, 1, 2, 0, "x")
 	icmp[9] = 1 // ICMP
 	v6 := make([]byte, 60)
@@ -201,5 +202,63 @@ func TestOtherPacketsPassUntouched(t *testing.T) {
 	out := readAll(m, d)
 	if [4]byte(out[0][12:16]) != markAddr || out[0][26] != 0 || out[0][27] != 0 {
 		t.Fatalf("UDP without checksum: %x", out[0][:28])
+	}
+}
+
+func TestBytesAreCountedPerApp(t *testing.T) {
+	d := &fakeDev{}
+	// the browser (uid 10001) talks to 443, another app (uid 10002, untouched) to 8443
+	m := New(d, func(proto byte, src, dst [4]byte, sport, dport uint16) (int, bool) {
+		if dport == 443 {
+			return 10001, false
+		}
+		return 10002, true
+	})
+	browser := packet(protoTCP, phoneAddr, site, 40000, 443, 0x02, "abcd")
+	other := packet(protoTCP, phoneAddr, site, 40001, 8443, 0x02, "x")
+	dns := packet(protoUDP, phoneAddr, [4]byte{1, 1, 1, 1}, 50001, 53, 0, "dns?")
+	d.in = [][]byte{browser, other, dns}
+	readAll(m, d)
+	// replies: to the browser's flow, to the untouched app's marked address, and one nobody asked for
+	r1 := packet(protoTCP, site, phoneAddr, 443, 40000, 0x12, "0123456789")
+	r2 := packet(protoTCP, site, srcFor(10002, true), 8443, 40001, 0x12, "yy")
+	stray := packet(protoUDP, site, phoneAddr, 9, 9, 0, "?")
+	m.Write([][]byte{r1, r2, stray}, 0)
+
+	u := m.Usage()
+	want := map[int][2]uint64{
+		10001:   {uint64(len(r1)), uint64(len(browser))},
+		10002:   {uint64(len(r2)), uint64(len(other))},
+		Unknown: {uint64(len(stray)), uint64(len(dns))},
+	}
+	for uid, w := range want {
+		if u[uid] != w {
+			t.Fatalf("uid %d: got rx/tx %v, want %v (all: %v)", uid, u[uid], w, u)
+		}
+	}
+}
+
+func TestSourceAddressCarriesTheApp(t *testing.T) {
+	cases := []struct {
+		uid   int
+		plain bool
+		want  [4]byte
+	}{
+		{10000, false, [4]byte{10, 9, 39, 16}},
+		{10000, true, [4]byte{10, 10, 39, 16}},
+		{1010123, false, [4]byte{10, 9, 105, 203}}, // work profile (user 10): only the low 16 bits
+		{Unknown, false, phoneAddr},
+		{Unknown, true, markAddr},
+	}
+	for _, c := range cases {
+		if got := srcFor(c.uid, c.plain); got != c.want {
+			t.Fatalf("srcFor(%d, %v) = %v, want %v", c.uid, c.plain, got, c.want)
+		}
+		if c.want != phoneAddr && !ours(c.want) {
+			t.Fatalf("%v not recognised as ours", c.want)
+		}
+	}
+	if ours(phoneAddr) || ours([4]byte{10, 8, 0, 9}) || ours([4]byte{10, 11, 0, 1}) {
+		t.Fatal("ours() too wide")
 	}
 }

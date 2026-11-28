@@ -15,7 +15,11 @@ class VpnActivity : Activity() {
     private val status by lazy { label() }
     private val vpnBtn by lazy { button("") { toggle() } }
     private val lockDot by lazy { status("Other apps blocked") }
-    private val caDot by lazy { status("Certificate installed") }
+    /** Whether HTTPS shrinking really works (see httpsState), from the server's STATUS. */
+    private val httpsRow by lazy { status("HTTPS shrinking") }
+    private var httpsStatus: HttpsStatus? = null
+    private var statusAt = 0L
+    private var fetchingStatus = false
     private val certRow by lazy { hbox(button("Save certificate") { pickCaFile() }, button("Install it") { openCaInstall() }) }
     /** Notifications per service (push session while the VPN is on); the dot shows whether it is connected. */
     private fun notifyBox(service: Int, name: String) = CheckBox(this).apply {
@@ -94,7 +98,7 @@ class VpnActivity : Activity() {
             label("Image shrinking"),
             proxyOn, webImages,
             video,
-            caDot,
+            httpsRow,
             certRow,
             saveBtn,
             label("WhatsApp images"),
@@ -128,8 +132,13 @@ class VpnActivity : Activity() {
         val AUTO = listOf(0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
     }
 
+    /** While the screen is shown: only then does it ask the server and refresh itself. */
+    private var resumed = false
+
     override fun onResume() {
         super.onResume()
+        resumed = true
+        statusAt = 0
         refresh()
     }
 
@@ -150,7 +159,8 @@ class VpnActivity : Activity() {
             saving = false
             r.onSuccess { App.I.prefs.edit().putString("proxy_sent", now.joinToString(",")).apply() }
                 .onFailure { toast("not saved: ${it.message}") }
-            updateSave()
+            statusAt = 0 // ask the server again: Save also retries hosts it had stopped decrypting
+            refresh()
         }
     }
 
@@ -184,13 +194,25 @@ class VpnActivity : Activity() {
         }
         // no certificate yet: show the two steps (the server only decrypts HTTPS once it is installed)
         certRow.visibility = if (!ca) View.VISIBLE else View.GONE
-        caDot.dot(Col.OK)
-        caDot.visibility = if (ca) View.VISIBLE else View.GONE
+        // what the server sees: asked on open, after Save, and every 15 s while the VPN is on
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (resumed && Vpn.isUp && !fetchingStatus && (statusAt == 0L || now - statusAt > 15_000)) {
+            fetchingStatus = true
+            App.I.bg({ App.I.status() }) { r ->
+                fetchingStatus = false
+                statusAt = android.os.SystemClock.elapsedRealtime()
+                r.onSuccess { httpsStatus = it }
+                if (alive()) refresh()
+            }
+        }
+        val (httpsDot, httpsText) = httpsState(ca, imageSettings().joinToString(",") != savedKey(), httpsStatus)
+        httpsRow.text = httpsText
+        httpsRow.dot(httpsDot)
         status.text = Vpn.stats(this)?.let { (rx, tx) -> "↓ ${fmtBytes(rx)}  ↑ ${fmtBytes(tx)}" } ?: ""
         status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
         // the VPN dot turns green once the server answers: refresh while this screen is open
         handler.removeCallbacks(tick)
-        if (Vpn.isUp) handler.postDelayed(tick, 2000)
+        if (Vpn.isUp && resumed) handler.postDelayed(tick, 2000) // not once the screen is left
     }
 
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -198,6 +220,7 @@ class VpnActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        resumed = false
         handler.removeCallbacks(tick)
     }
 
@@ -242,5 +265,19 @@ class VpnActivity : Activity() {
     /** Android's notification permission, asked once (later: the red "Notifications allowed" row). */
     private fun askNotifications() {
         if (!Notify.allowed(this)) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2)
+    }
+}
+
+/** The "HTTPS shrinking" row: (dot colour or null, text). Red when it can't work, green once the phone
+ *  has accepted the server's certificate (with the number of images shrunk), no dot while unknown. */
+fun httpsState(caInstalled: Boolean, unsaved: Boolean, s: HttpsStatus?): Pair<Int?, String> {
+    val name = "HTTPS shrinking"
+    return when {
+        !caInstalled -> Col.BAD to "$name · no certificate"
+        unsaved || s?.httpsOn == false -> Col.BAD to "$name · tap Save"
+        s == null -> null to name
+        s.rejectedAgo != null && (s.okAgo == null || s.rejectedAgo < s.okAgo) -> Col.BAD to "$name · certificate rejected"
+        s.okAgo != null -> Col.OK to "$name · ${s.images} images"
+        else -> null to name
     }
 }

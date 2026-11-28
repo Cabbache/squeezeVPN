@@ -5,21 +5,23 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.widget.ListView
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.Switch
+import android.widget.TextView
 
-/** Chat list. Nothing goes over the network unless the user taps something
- *  (or explicitly set an auto-refresh interval in settings). */
+/** Home: one tile per messaging service (WhatsApp, Signal) with its connection dot and how many
+ *  chats have new messages, then Check, settings, data usage and Sync. Nothing goes over the network
+ *  unless the user taps something (or explicitly set an auto-check interval in settings). */
 class MainActivity : Activity() {
-    private lateinit var adapter: ListAdapter<PChat>
     private val status by lazy { label() }
     private val serverDot by lazy { status("Server") }
-    private val waDot by lazy { status("WhatsApp") }
-    private val sigDot by lazy { status("Signal") }
     private val vpnDot by lazy { status("VPN") }
-    private val empty by lazy { label("No chats yet — tap Check for new messages", 16f) }
+    private val tiles = LinkedHashMap<Svc, Pair<View, TextView>>()
     private lateinit var free: Switch
-    private var bothServices = false
     private val handler = Handler(Looper.getMainLooper())
     private val autoCheck = object : Runnable {
         override fun run() {
@@ -30,21 +32,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        adapter = ListAdapter(this, App.I.store.chats) { c ->
-            val last = c.msgs.lastOrNull()?.let { m -> " — " + (m.text.ifEmpty { "[${T.KIND_NAMES.getOrElse(m.kind) { "media" }}]" }).take(40) } ?: ""
-            val text = (if (c.unread > 0) "● ${c.name} (${c.unread} new)" else c.name) + last
-            // with chats from both services, a small grey S or W tells them apart
-            if (!bothServices) text else android.text.SpannableString((if (c.service == T.SERVICE_SIGNAL) "S  " else "W  ") + text).apply {
-                setSpan(android.text.style.ForegroundColorSpan(0xFF9E9E9E.toInt()), 0, 1, 0)
-            }
-        }
-        val list = ListView(this).apply {
-            this.adapter = this@MainActivity.adapter
-            // the list is sorted newest first: open the chat by its own index, not the list position
-            setOnItemClickListener { _, _, i, _ ->
-                startActivity(Intent(this@MainActivity, ChatActivity::class.java).putExtra("chat", this@MainActivity.adapter.items[i].idx))
-            }
-        }
         free = Switch(this).apply {
             text = "Free data — Sync"
             isChecked = App.I.prefs.getBoolean("free", false)
@@ -53,17 +40,39 @@ class MainActivity : Activity() {
                 if (on) sync()
             }
         }
+        val tileRow = LinearLayout(this).apply {
+            setPadding(0, dp(16), 0, dp(16))
+            for (svc in Svc.entries) {
+                val (tile, info) = tile(svc)
+                tiles[svc] = tile to info
+                addView(tile, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6); marginEnd = dp(6) })
+            }
+        }
         show(vbox(
-            row(serverDot, waDot, sigDot, vpnDot),
+            row(serverDot, vpnDot),
             status,
-            hbox(button("Check for new messages") { check(quiet = false) }, button("VPN & settings") {
-                startActivity(Intent(this, VpnActivity::class.java))
-            }),
-            button("Data usage") { startActivity(Intent(this, UsageActivity::class.java)) },
+            tileRow,
+            button("Check for new messages") { check(quiet = false) },
+            hbox(button("VPN & settings") { startActivity(Intent(this, VpnActivity::class.java)) },
+                button("Data usage") { startActivity(Intent(this, UsageActivity::class.java)) }),
             free,
-            empty,
-            list.also { it.layoutParams = weight() },
         ))
+    }
+
+    /** A big icon with the service's name; below it a dot (connected or not) and "3 new". */
+    private fun tile(svc: Svc): Pair<View, TextView> {
+        val info = label("", 14f).apply { gravity = Gravity.CENTER }
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(8), dp(18), dp(8), dp(14))
+            background = rounded(surface(), 18)
+            addView(ImageView(context).apply { setImageResource(svc.icon) }, LinearLayout.LayoutParams(dp(72), dp(72)))
+            addView(label(svc.title, 18f).apply { setTypeface(typeface, android.graphics.Typeface.BOLD); gravity = Gravity.CENTER })
+            addView(info)
+            setOnClickListener { startActivity(Intent(this@MainActivity, ServiceActivity::class.java).putExtra("service", svc.id)) }
+        }
+        return tile to info
     }
 
     override fun onResume() {
@@ -84,17 +93,18 @@ class MainActivity : Activity() {
     private fun refresh() {
         val a = App.I
         serverDot.dot(a.serverOk?.let { if (it) Col.OK else Col.BAD })
-        waDot.dot(if (a.waState < 0) null else if (a.waState == T.WA_CONNECTED) Col.OK else Col.BAD)
-        waDot.visibility = if (a.waState == T.WA_OFF) android.view.View.GONE else android.view.View.VISIBLE
-        sigDot.dot(if (a.sigState < 0) null else if (a.sigState == T.WA_CONNECTED) Col.OK else Col.BAD)
-        // Signal appears once the server says it is used (WhatsApp shows until the server says it isn't)
-        sigDot.visibility = if (a.sigState < 0 || a.sigState == T.WA_OFF) android.view.View.GONE else android.view.View.VISIBLE
-        bothServices = a.store.chats.map { it.service }.distinct().size > 1
         vpnDot.dot(Vpn.state(this).first)
         status.text = "↑ ${fmtBytes(a.bytesUp)}  ↓ ${fmtBytes(a.bytesDown)}" + (if (a.status.isNotEmpty()) "  ·  ${a.status}" else "")
-        adapter.items = a.store.chats.sortedByDescending { it.msgs.lastOrNull()?.seq ?: 0 }
-        adapter.notifyDataSetChanged()
-        empty.visibility = if (adapter.items.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
+        for ((svc, t) in tiles) {
+            val state = if (svc == Svc.SIGNAL) a.sigState else a.waState
+            // shown when it has chats here, or the server says it is used (WhatsApp: unless it says it isn't)
+            val hasChats = a.store.chats.any { it.service == svc.id }
+            val used = hasChats || if (svc == Svc.SIGNAL) state >= 0 && state != T.WA_OFF else state != T.WA_OFF
+            t.first.visibility = if (used) View.VISIBLE else View.GONE
+            val news = a.store.chats.count { it.service == svc.id && it.unread > 0 && !a.ignored(it) }
+            t.second.text = if (news > 0) "$news new" else "up to date"
+            t.second.dot(if (state < 0) null else if (state == T.WA_CONNECTED) Col.OK else Col.BAD)
+        }
     }
 
     private fun check(quiet: Boolean) {

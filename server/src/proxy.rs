@@ -16,7 +16,8 @@ use hyper::header::{
     HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, TE, TRANSFER_ENCODING, UPGRADE,
 };
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode, Version};
+use hyper::body::Body as _;
+use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::ServerName;
 use std::net::SocketAddr;
@@ -49,7 +50,7 @@ fn status(code: StatusCode) -> Response<Body> {
 pub struct Upstream {
     addr: SocketAddr,
     tls: Option<(TlsConnector, ServerName<'static>)>,
-    idle: Mutex<Vec<SendRequest<Incoming>>>,
+    idle: Mutex<Vec<SendRequest<Body>>>,
 }
 
 impl Upstream {
@@ -62,7 +63,7 @@ impl Upstream {
     }
 
     /// Opens a new connection; for TLS this verifies the server certificate (fails if invalid).
-    pub async fn open(&self) -> anyhow::Result<SendRequest<Incoming>> {
+    pub async fn open(&self) -> anyhow::Result<SendRequest<Body>> {
         let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect(self.addr)).await??;
         match &self.tls {
             None => handshake(tcp).await,
@@ -70,19 +71,20 @@ impl Upstream {
         }
     }
 
-    async fn sender(&self) -> anyhow::Result<SendRequest<Incoming>> {
+    /// An idle connection if one is ready (true = reused), else a new one.
+    async fn sender(&self) -> anyhow::Result<(SendRequest<Body>, bool)> {
         {
             let mut idle = self.idle.lock().unwrap();
             idle.retain(|s| !s.is_closed());
             if let Some(i) = idle.iter().position(|s| s.is_ready()) {
-                return Ok(idle.swap_remove(i));
+                return Ok((idle.swap_remove(i), true));
             }
         }
-        self.open().await
+        Ok((self.open().await?, false))
     }
 
     /// Returns a connection for reuse (it becomes ready again once its response body is done).
-    pub fn give_back(&self, s: SendRequest<Incoming>) {
+    pub fn give_back(&self, s: SendRequest<Body>) {
         let mut idle = self.idle.lock().unwrap();
         if idle.len() < POOL {
             idle.push(s);
@@ -90,7 +92,7 @@ impl Upstream {
     }
 }
 
-async fn handshake<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(io: I) -> anyhow::Result<SendRequest<Incoming>> {
+async fn handshake<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(io: I) -> anyhow::Result<SendRequest<Body>> {
     let (sender, conn) = hyper::client::conn::http1::Builder::new().handshake(TokioIo::new(io)).await?;
     tokio::spawn(async move {
         let _ = conn.with_upgrades().await;
@@ -99,17 +101,17 @@ async fn handshake<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(io: I) ->
 }
 
 /// Serves one plain-HTTP connection from the phone to `upstream`.
-pub async fn serve_conn<I>(io: I, upstream: SocketAddr, cfg: Arc<RwLock<ProxyCfg>>)
+pub async fn serve_conn<I>(io: I, upstream: SocketAddr, cfg: Arc<RwLock<ProxyCfg>>, app: u16)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve(io, Arc::new(Upstream::plain(upstream)), cfg, true).await;
+    serve(io, Arc::new(Upstream::plain(upstream)), cfg, true, app).await;
 }
 
 /// Serves HTTP/1.1 or HTTP/2 (auto-detected) from the phone; returns the number of requests handled.
 /// `count_stream`: count the connection for its site at the first request (plain HTTP; for HTTPS
 /// `mitm.rs` already counted it from the TLS hello).
-pub async fn serve<I>(io: I, up: Arc<Upstream>, cfg: Arc<RwLock<ProxyCfg>>, count_stream: bool) -> usize
+pub async fn serve<I>(io: I, up: Arc<Upstream>, cfg: Arc<RwLock<ProxyCfg>>, count_stream: bool, app: u16) -> usize
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -120,7 +122,7 @@ where
             let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).or(req.uri().host()).unwrap_or("?");
             crate::activity::stream(host);
         }
-        handle(req, up.clone(), cfg.clone())
+        handle(req, up.clone(), cfg.clone(), app)
     });
     let mut b = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     // HTTP/2 to the phone: read at most this far ahead of what the phone has taken, per request. hyper's
@@ -164,7 +166,7 @@ fn to_http1(req: &mut Request<Incoming>) {
     }
 }
 
-async fn handle(mut req: Request<Incoming>, up: Arc<Upstream>, cfg: Arc<RwLock<ProxyCfg>>) -> Result<Response<Body>, hyper::Error> {
+async fn handle(mut req: Request<Incoming>, up: Arc<Upstream>, cfg: Arc<RwLock<ProxyCfg>>, app: u16) -> Result<Response<Body>, hyper::Error> {
     to_http1(&mut req);
     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("?").to_owned();
     let (method, path) = (req.method().to_string(), req.uri().to_string());
@@ -189,18 +191,40 @@ async fn handle(mut req: Request<Incoming>, up: Arc<Upstream>, cfg: Arc<RwLock<P
     let webp_ok = req.headers().get(ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("image/webp"));
     // WebSocket and other HTTP/1.1 upgrades: hand both connections over to a raw relay
     let phone_upgrade = req.headers().contains_key(UPGRADE).then(|| hyper::upgrade::on(&mut req));
-    let mut sender = match up.sender().await {
+    // A reused connection may be closed by the site just as the request goes out (its keep-alive ran
+    // out): the browser would get a 502 and a page missing a script, until reloaded. Requests without
+    // a body (nearly every script, style and image) are sent again once on a new connection.
+    let (parts, body) = req.into_parts();
+    let again = (matches!(parts.method, Method::GET | Method::HEAD) && body.is_end_stream()).then(|| {
+        let mut r = Request::new(full(Bytes::new()));
+        *r.method_mut() = parts.method.clone();
+        *r.uri_mut() = parts.uri.clone();
+        *r.version_mut() = parts.version;
+        *r.headers_mut() = parts.headers.clone();
+        r
+    });
+    let req = Request::from_parts(parts, body.boxed());
+    let failed = |e: &dyn std::fmt::Display| {
+        log::info!("{method} {host}{}: site connection failed ({e}), answered 502", crate::activity::short_path(&path));
+        Ok(status(StatusCode::BAD_GATEWAY))
+    };
+    let (mut sender, reused) = match up.sender().await {
         Ok(s) => s,
-        Err(e) => {
-            log::debug!("proxy upstream {host}: {e:#}");
-            return Ok(status(StatusCode::BAD_GATEWAY));
-        }
+        Err(e) => return failed(&format!("{e:#}")),
     };
     let mut resp = match sender.send_request(req).await {
         Ok(r) => r,
         Err(e) => {
-            log::debug!("proxy request {host}: {e}");
-            return Ok(status(StatusCode::BAD_GATEWAY));
+            let Some(req) = again.filter(|_| reused) else { return failed(&e) };
+            log::debug!("{host}: reused connection failed ({e}), retrying on a new one");
+            sender = match up.open().await {
+                Ok(s) => s,
+                Err(e) => return failed(&format!("{e:#}")),
+            };
+            match sender.send_request(req).await {
+                Ok(r) => r,
+                Err(e) => return failed(&e),
+            }
         }
     };
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -241,14 +265,14 @@ async fn handle(mut req: Request<Incoming>, up: Arc<Upstream>, cfg: Arc<RwLock<P
         } else {
             0
         };
-        return Ok(resp.map(|b| MeteredBody::new(b, host.clone(), kind, pace).boxed()));
+        return Ok(resp.map(|b| MeteredBody::new(b, host.clone(), kind, pace, app).boxed()));
     }
     let (mut parts, body) = resp.into_parts();
     let orig = match collect_upto(body, MAX_IMAGE).await {
         Ok(Ok(b)) => b,
         // bigger than we re-encode (only possible without Content-Length): pass it on untouched
         Ok(Err((read, rest))) => {
-            let body = MeteredBody::new(Replay { pre: Some(read), rest }, host, kind, 0);
+            let body = MeteredBody::new(Replay { pre: Some(read), rest }, host, kind, 0, app);
             return Ok(Response::from_parts(parts, body.boxed()));
         }
         Err(_) => return Ok(status(StatusCode::BAD_GATEWAY)),
@@ -256,7 +280,7 @@ async fn handle(mut req: Request<Incoming>, up: Arc<Upstream>, cfg: Arc<RwLock<P
     let out = match crate::img::shrink_async(orig.to_vec(), cfg.max_dim, cfg.quality, webp_ok).await {
         Ok(Some((small, mime))) => {
             crate::activity::image(&host, &path, &ctype, mime, orig.len() as u64, small.len() as u64);
-            crate::activity::add(&host, crate::activity::Kind::Images, small.len() as u64, (orig.len() - small.len()) as u64);
+            crate::activity::add_app(app, &host, crate::activity::Kind::Images, small.len() as u64, (orig.len() - small.len()) as u64);
             parts.headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
             // The browser keeps it but re-checks before each use, so new settings take effect (see Tag).
             parts.headers.insert(ETAG, Tag::make(cfg.quality, cfg.max_dim, &parts.headers));
@@ -266,7 +290,7 @@ async fn handle(mut req: Request<Incoming>, up: Arc<Upstream>, cfg: Arc<RwLock<P
             Bytes::from(small)
         }
         _ => {
-            crate::activity::add(&host, crate::activity::Kind::Images, orig.len() as u64, 0);
+            crate::activity::add_app(app, &host, crate::activity::Kind::Images, orig.len() as u64, 0);
             orig
         }
     };
@@ -360,6 +384,8 @@ struct MeteredBody<B> {
     kind: crate::activity::Kind,
     /// Speed limit in bytes/s, shared by all video (0 = none).
     pace: u64,
+    /// The phone app (0 = not known).
+    app: u16,
     /// Read from the site, not yet sent.
     rest: Bytes,
     /// A piece waiting for its turn, and the timer it waits on.
@@ -367,8 +393,8 @@ struct MeteredBody<B> {
 }
 
 impl<B> MeteredBody<B> {
-    fn new(inner: B, host: String, kind: crate::activity::Kind, pace: u64) -> Self {
-        MeteredBody { inner, host, kind, pace, rest: Bytes::new(), due: None }
+    fn new(inner: B, host: String, kind: crate::activity::Kind, pace: u64, app: u16) -> Self {
+        MeteredBody { inner, host, kind, pace, app, rest: Bytes::new(), due: None }
     }
 }
 
@@ -392,7 +418,7 @@ impl<B: hyper::body::Body<Data = Bytes> + Unpin> hyper::body::Body for MeteredBo
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
         let this = &mut *self;
         let out = |this: &MeteredBody<B>, piece: Bytes| {
-            crate::activity::add(&this.host, this.kind, piece.len() as u64, 0);
+            crate::activity::add_app(this.app, &this.host, this.kind, piece.len() as u64, 0);
             Poll::Ready(Some(Ok(Frame::data(piece))))
         };
         loop {
@@ -414,7 +440,7 @@ impl<B: hyper::body::Body<Data = Bytes> + Unpin> hyper::body::Body for MeteredBo
                 Some(Ok(f)) if this.pace > 0 && f.is_data() => this.rest = f.into_data().unwrap_or_default(),
                 Some(Ok(f)) => {
                     if let Some(d) = f.data_ref() {
-                        crate::activity::add(&this.host, this.kind, d.len() as u64, 0);
+                        crate::activity::add_app(this.app, &this.host, this.kind, d.len() as u64, 0);
                     }
                     return Poll::Ready(Some(Ok(f)));
                 }
@@ -579,7 +605,7 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                tokio::spawn(serve_conn(s, up, c.clone()));
+                tokio::spawn(serve_conn(s, up, c.clone(), 0));
             }
         });
         let conn = || async { TcpStream::connect(proxy).await.unwrap() };
@@ -622,7 +648,7 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                tokio::spawn(serve_conn(s, up, c.clone()));
+                tokio::spawn(serve_conn(s, up, c.clone(), 0));
             }
         });
         (addr, up.to_string(), cfg)
@@ -792,7 +818,7 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             let (s, _) = l.accept().await.unwrap();
             let cfg = Arc::new(RwLock::new(ProxyCfg { enabled: true, quality: 30, max_dim: 320, https: false, video_kbps: 0 }));
-            serve_conn(SlowPhone { inner: s, written: w, cap: 200_000 }, up, cfg).await;
+            serve_conn(SlowPhone { inner: s, written: w, cap: 200_000 }, up, cfg, 0).await;
         });
         let before = video_bytes("cancel.test");
         let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
@@ -865,4 +891,46 @@ pub(crate) mod tests {
         assert!(!t.at_least(&cfg(41, 1280)) && !t.at_least(&cfg(40, 2000)) && !t.at_least(&cfg(40, 0)));
         assert!(Tag::find("\"v1\"").is_none());
     }
+
+    /// A site that answers the first request on each connection and hangs up when the second one
+    /// arrives, as when its keep-alive runs out just as a request goes out: the page still loads.
+    #[tokio::test]
+    async fn a_closed_reused_connection_is_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut got = Vec::new();
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                    }
+                    s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nok").await.unwrap();
+                    let _ = s.read(&mut buf).await; // the next request: hang up without answering
+                });
+            }
+        });
+        let cfg = Arc::new(RwLock::new(ProxyCfg { enabled: true, quality: 30, max_dim: 320, https: false, video_kbps: 0 }));
+        let (phone, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(serve(server, Arc::new(Upstream::plain(addr)), cfg, false, 0));
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(phone)).await.unwrap();
+        tokio::spawn(conn);
+        for i in 0..3 {
+            let req = Request::get(format!("/s{i}.js")).header(HOST, "site.test").body(http_body_util::Empty::<Bytes>::new()).unwrap();
+            let resp = tx.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "request {i}");
+            assert_eq!(&resp.into_body().collect().await.unwrap().to_bytes()[..], b"ok");
+        }
+        assert!(conns.load(std::sync::atomic::Ordering::Relaxed) >= 3);
+    }
+
 }

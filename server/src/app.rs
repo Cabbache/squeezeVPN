@@ -82,8 +82,12 @@ pub struct App {
     pub proxy: Arc<RwLock<ProxyCfg>>,
     /// HTTPS-interception CA certificate (DER), handed to the phone on request.
     pub ca: std::sync::OnceLock<Vec<u8>>,
-    /// Recent SEND/PROXY_CFG replies by client_id (dedup of retries).
-    sent: Mutex<VecDeque<(u64, Vec<u8>)>>,
+    /// The HTTPS interceptor, for its status and to clear its passthrough list on Save.
+    pub mitm: std::sync::OnceLock<Arc<crate::mitm::Mitm>>,
+    /// Recent SEND replies by (client_id, fingerprint of the request), so a retry isn't sent twice. The
+    /// fingerprint makes sure a *different* message that reuses a client_id (a reinstalled app counts
+    /// from 1 again) is sent, not answered with an old reply.
+    sent: Mutex<VecDeque<(u64, u64, Vec<u8>)>>,
     in_flight: Mutex<HashSet<u64>>,
     /// WhatsApp ids of messages we sent, so their echo is not logged twice.
     pub own_ids: Mutex<HashSet<String>>,
@@ -91,6 +95,9 @@ pub struct App {
     pub hub: crate::notify::Hub,
     pub mutes: Mutex<crate::notify::Mutes>,
 }
+
+/// Recent SEND replies (see `App::sent`); deleted by `svpn provision`, as a new phone counts from 1.
+pub const REPLIES: &str = "replies.bin";
 
 fn err(code: u8, reference: u64) -> Vec<Vec<u8>> {
     let mut b = vec![hdr(T_ERR, CODEC_RAW), code];
@@ -104,13 +111,14 @@ impl App {
             .ok()
             .and_then(|b| ProxyCfg::decode(&mut &b[..]).ok())
             .unwrap_or_default();
-        let sent = std::fs::read(data.join("sent.bin"))
+        let _ = std::fs::remove_file(data.join("sent.bin")); // replies kept by client_id alone: unsafe
+        let sent = std::fs::read(data.join(REPLIES))
             .ok()
             .and_then(|b| {
                 let mut s = &b[..];
                 let mut q = VecDeque::new();
                 while !s.is_empty() {
-                    q.push_back((get_uv(&mut s).ok()?, get_bytes(&mut s).ok()?.to_vec()));
+                    q.push_back((get_uv(&mut s).ok()?, get_uv(&mut s).ok()?, get_bytes(&mut s).ok()?.to_vec()));
                 }
                 Some(q)
             })
@@ -126,6 +134,7 @@ impl App {
             sig: RwLock::new(None),
             proxy: Arc::new(RwLock::new(proxy)),
             ca: Default::default(),
+            mitm: Default::default(),
             sent: Mutex::new(sent),
             in_flight: Mutex::new(HashSet::new()),
             own_ids: Mutex::new(HashSet::new()),
@@ -134,24 +143,25 @@ impl App {
         }
     }
 
-    fn remember_reply(&self, client_id: u64, reply: &[u8]) {
+    fn remember_reply(&self, client_id: u64, fp: u64, reply: &[u8]) {
         let mut q = self.sent.lock().unwrap();
-        q.push_back((client_id, reply.to_vec()));
+        q.push_back((client_id, fp, reply.to_vec()));
         while q.len() > 256 {
             q.pop_front();
         }
         let mut b = Vec::new();
-        for (id, r) in q.iter() {
+        for (id, fp, r) in q.iter() {
             put_uv(&mut b, *id);
+            put_uv(&mut b, *fp);
             put_bytes(&mut b, r);
         }
-        if let Err(e) = std::fs::write(self.data.join("sent.bin"), b) {
-            log::error!("saving sent.bin: {e}");
+        if let Err(e) = std::fs::write(self.data.join(REPLIES), b) {
+            log::error!("saving {REPLIES}: {e}");
         }
     }
 
-    fn cached_reply(&self, client_id: u64) -> Option<Vec<u8>> {
-        self.sent.lock().unwrap().iter().rev().find(|e| e.0 == client_id).map(|e| e.1.clone())
+    fn cached_reply(&self, client_id: u64, fp: u64) -> Option<Vec<u8>> {
+        self.sent.lock().unwrap().iter().rev().find(|e| e.0 == client_id && e.1 == fp).map(|e| e.2.clone())
     }
 
     /// WhatsApp's and Signal's state in one byte (SUMMARY, SYNC_DONE).
@@ -189,6 +199,14 @@ impl App {
                 let der = self.ca.get().ok_or_else(|| anyhow!("no CA"))?;
                 Ok(vec![[&[hdr(T_CA_CERT, CODEC_RAW)][..], der].concat()])
             }
+            T_STATUS => {
+                let (ok, rejected) = self.mitm.get().map_or((None, None), |m| m.status());
+                let mut r = vec![hdr(T_STATUS_REPLY, CODEC_RAW), self.proxy.read().unwrap().https as u8];
+                put_uv(&mut r, ok.map_or(0, |s| s + 1));
+                put_uv(&mut r, rejected.map_or(0, |s| s + 1));
+                put_uv(&mut r, crate::activity::images_shrunk());
+                Ok(vec![r])
+            }
             T_USAGE => {
                 let reset = get_u8(&mut b).unwrap_or(0) & 1 == 1;
                 let (codec, body) = pack(&crate::activity::usage(40), &build_dict(&[], &[]));
@@ -205,13 +223,15 @@ impl App {
         let dict_id = get_uv(b)?;
         let since = get_uv(b)?;
         let known = get_uv(b)? as usize;
+        let ignored = self.mutes.lock().unwrap().ignored(); // before the store lock: never hold both
         let st = self.store.lock().unwrap();
         let Some(synced) = st.dict(dict_id) else { return Ok(err(ERR_UNKNOWN_DICT, dict_id)) };
         let known = known.min(st.chats.len());
         let mut body = Vec::new();
         put_uv(&mut body, st.head);
         body.push(self.states());
-        let entries = st.summary(since);
+        // ignored chats (spam groups) cost nothing here; FETCH and Sync still serve them
+        let entries: Vec<_> = st.summary(since).into_iter().filter(|&(c, _)| !ignored.contains(&st.chats[c].jid)).collect();
         put_uv(&mut body, entries.len() as u64);
         for (chat, n) in entries {
             put_uv(&mut body, chat as u64);
@@ -281,7 +301,13 @@ impl App {
 
     async fn send(&self, codec: u8, b: &mut &[u8]) -> Result<Vec<Vec<u8>>> {
         let client_id = get_uv(b)?;
-        if let Some(r) = self.cached_reply(client_id) {
+        // a retry repeats the request byte for byte (same text, same cursor)
+        let fp = {
+            use sha2::Digest;
+            let h = sha2::Sha256::new().chain_update([codec]).chain_update(&**b).finalize();
+            u64::from_le_bytes(h[..8].try_into().unwrap())
+        };
+        if let Some(r) = self.cached_reply(client_id, fp) {
             return Ok(vec![r]);
         }
         let dict_id = get_uv(b)?;
@@ -316,7 +342,7 @@ impl App {
         put_uv(&mut r, seq);
         put_uv(&mut r, prev);
         put_uv(&mut r, zz(ts));
-        self.remember_reply(client_id, &r);
+        self.remember_reply(client_id, fp, &r);
         Ok(vec![r])
     }
 
@@ -388,12 +414,12 @@ impl App {
     fn mute(&self, b: &mut &[u8]) -> Result<Vec<Vec<u8>>> {
         let client_id = get_uv(b)?;
         let chat = get_uv(b)? as usize;
-        let muted = get_u8(b)? == 1;
+        let level = get_u8(b)?;
         let Some(jid) = self.store.lock().unwrap().chats.get(chat).map(|c| c.jid.clone()) else {
             return Ok(err(ERR_UNKNOWN_CHAT, chat as u64));
         };
-        self.mutes.lock().unwrap().set_app(&jid, muted, &self.data);
-        log::info!("chat {chat}: notifications {}", if muted { "off" } else { "on" });
+        self.mutes.lock().unwrap().set_app(&jid, level, &self.data);
+        log::info!("chat {chat}: {}", ["notifications on", "notifications off", "ignored"][level.min(2) as usize]);
         let mut r = vec![hdr(T_ACK, CODEC_RAW)];
         put_uv(&mut r, client_id);
         Ok(vec![r])
@@ -404,6 +430,9 @@ impl App {
         let cfg = ProxyCfg::decode(b)?;
         *self.proxy.write().unwrap() = cfg;
         std::fs::write(self.data.join("proxy.bin"), cfg.encode())?;
+        if let Some(m) = self.mitm.get() {
+            m.reset_passthrough();
+        }
         let mut r = vec![hdr(T_ACK, CODEC_RAW)];
         put_uv(&mut r, client_id);
         Ok(vec![r])

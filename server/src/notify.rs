@@ -20,9 +20,16 @@ const IDLE: Duration = Duration::from_secs(30 * 60);
 /// Recent notifications kept for a phone that reconnects (e.g. after switching networks).
 const RECENT: usize = 64;
 
+/// `muted_until` of a chat ignored in our app: no notifications at all, and left out of Check.
+pub const IGNORED: i64 = -2;
+
 /// Should a message notify the phone? Like WhatsApp: not in a muted chat, unless it mentions you or
-/// replies to you. `muted_until`: 0 = not muted, -1 = muted for ever, else unix seconds.
+/// replies to you; never in an ignored chat. `muted_until`: 0 = not muted, -1 = muted for ever,
+/// IGNORED, else unix seconds.
 pub fn should_notify(muted_until: i64, now: i64, mentioned_me: bool, replied_to_me: bool) -> bool {
+    if muted_until == IGNORED {
+        return false;
+    }
     let muted = muted_until == -1 || muted_until > now;
     !muted || mentioned_me || replied_to_me
 }
@@ -108,14 +115,19 @@ impl Mutes {
         save_map(&self.wa, &data.join("mutes.bin"));
     }
 
-    /// The bell in our app: mutes a chat for ever, or lifts that.
-    pub fn set_app(&mut self, jid: &str, muted: bool, data: &Path) {
-        if muted {
-            self.app.insert(jid.to_owned(), -1);
-        } else {
-            self.app.remove(jid);
-        }
+    /// The bell in our app: 0 = notifications on, 1 = muted for ever, 2 = ignored (see IGNORED).
+    pub fn set_app(&mut self, jid: &str, level: u8, data: &Path) {
+        match level {
+            0 => self.app.remove(jid),
+            1 => self.app.insert(jid.to_owned(), -1),
+            _ => self.app.insert(jid.to_owned(), IGNORED),
+        };
         save_map(&self.app, &data.join("app_mutes.bin"));
+    }
+
+    /// Chats ignored in our app.
+    pub fn ignored(&self) -> std::collections::HashSet<String> {
+        self.app.iter().filter(|e| *e.1 == IGNORED).map(|e| e.0.clone()).collect()
     }
 }
 
@@ -228,6 +240,7 @@ mod tests {
         assert!(should_notify(now - 60, now, false, false), "mute ran out");
         assert!(should_notify(-1, now, true, false), "muted, but you are mentioned");
         assert!(should_notify(-1, now, false, true), "muted, but it replies to you");
+        assert!(!should_notify(IGNORED, now, true, true), "ignored: not even mentions");
     }
 
     #[test]
@@ -242,11 +255,13 @@ mod tests {
         let again = Mutes::load(&dir);
         assert_eq!((again.get("123@g.us"), again.get("456@s.whatsapp.net"), again.get("789@g.us"), again.len()), (-1, 1_900_000_000, 0, 2));
         // the bell in our app, on top of WhatsApp's own setting
-        m.set_app("sig:abc", true, &dir);
-        m.set_app("456@s.whatsapp.net", true, &dir);
+        m.set_app("sig:abc", 1, &dir);
+        m.set_app("456@s.whatsapp.net", 1, &dir);
+        m.set_app("spam@g.us", 2, &dir);
         let again = Mutes::load(&dir);
-        assert_eq!((again.get("sig:abc"), again.get("456@s.whatsapp.net")), (-1, -1));
-        m.set_app("456@s.whatsapp.net", false, &dir);
+        assert_eq!((again.get("sig:abc"), again.get("456@s.whatsapp.net"), again.get("spam@g.us")), (-1, -1, IGNORED));
+        assert_eq!(again.ignored(), ["spam@g.us".to_string()].into());
+        m.set_app("456@s.whatsapp.net", 0, &dir);
         assert_eq!(Mutes::load(&dir).get("456@s.whatsapp.net"), 1_900_000_000, "WhatsApp's own mute stays");
         std::fs::remove_dir_all(dir).unwrap();
     }

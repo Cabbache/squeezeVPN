@@ -51,6 +51,8 @@ fn type_name(t: u8) -> &'static str {
         T_PROXY_CFG => "proxy settings",
         T_CA => "certificate",
         T_USAGE => "data usage",
+        T_MUTE => "chat setting",
+        T_STATUS => "https status",
         _ => "unknown request",
     }
 }

@@ -197,6 +197,14 @@ async fn restricted_mode_end_to_end() {
     let r2 = p.req(&send).await;
     assert_eq!(r2, r);
     assert_eq!(app.store.lock().unwrap().chats[0].stream.len(), local.len());
+    // a different message that reuses the client_id (e.g. from a reinstalled app) is really sent
+    let mut other = vec![hdr(T_SEND, CODEC_RAW)];
+    other.extend_from_slice(&q);
+    other.extend_from_slice(b"a new message");
+    let r3 = p.req(&other).await;
+    assert_ne!(r3, r);
+    assert_eq!(split_hdr(r3[0][0]).0, T_SENT);
+    assert!(app.store.lock().unwrap().chats[0].stream.len() > local.len());
 
     // MEDIA: tap-to-download, recompressed, in chunks
     let img_seq = app.store.lock().unwrap().chats[1].index.last().unwrap().0;
@@ -248,6 +256,14 @@ async fn restricted_mode_end_to_end() {
     let _ = app.ca.set(b"fake ca der".to_vec());
     let r = p.req(&[hdr(T_CA, CODEC_RAW)]).await;
     assert_eq!(r[0], [&[hdr(T_CA_CERT, CODEC_RAW)][..], b"fake ca der"].concat());
+
+    // HTTPS status: on, nothing accepted or rejected yet (no interceptor in this test)
+    let r = p.req(&[hdr(T_STATUS, CODEC_RAW)]).await;
+    assert_eq!(&r[0][..2], &[hdr(T_STATUS_REPLY, CODEC_RAW), 1]);
+    let mut b = &r[0][2..];
+    assert_eq!((get_uv(&mut b).unwrap(), get_uv(&mut b).unwrap()), (0, 0));
+    get_uv(&mut b).unwrap(); // images shrunk: shared with other tests running at the same time
+    assert!(b.is_empty());
 
     // "Data usage": totals and sites, compressed; with the reset flag the next reply starts from zero
     let _l = crate::activity::TEST_LOCK.lock().await;
@@ -496,4 +512,23 @@ async fn signal_chats_go_to_signal() {
     p.req(&mute).await;
     arrive(2002, false);
     assert_eq!(live.try_recv().expect("unmuted again").seq, 2002);
+
+    // ignored (level 2): not even a mention notifies, and CHECK leaves the chat out
+    mute[1] = 79;
+    *mute.last_mut().unwrap() = 2;
+    p.req(&mute).await;
+    arrive(2003, true);
+    assert!(live.try_recv().is_err(), "the ignored chat did not notify");
+    let mut q = vec![hdr(T_CHECK, CODEC_RAW)];
+    put_uv(&mut q, 0);
+    put_uv(&mut q, 0);
+    put_uv(&mut q, 2);
+    let r = p.req(&q).await;
+    let body = unpack(split_hdr(r[0][0]).1, &r[0][1..], &build_dict(b"", &names), 1 << 16).unwrap();
+    let mut b = &body[..];
+    get_uv(&mut b).unwrap();
+    get_u8(&mut b).unwrap();
+    let n = get_uv(&mut b).unwrap();
+    let listed: Vec<usize> = (0..n).map(|_| { let c = get_uv(&mut b).unwrap() as usize; get_uv(&mut b).unwrap(); c }).collect();
+    assert!(!listed.contains(&chat), "ignored chat in CHECK: {listed:?}");
 }

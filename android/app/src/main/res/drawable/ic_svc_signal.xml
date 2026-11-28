@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Our own Signal-style icon (not the Signal logo): a blue circle with an outlined speech bubble. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="72dp"
+    android:height="72dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path android:fillColor="#3A76F0" android:pathData="M24,0 a24,24 0 1,0 0.01,0 Z" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineJoin="round"
+        android:pathData="M24,12 C17.4,12 12,16.9 12,23 C12,26.2 13.5,29.1 16,31.1 L15,36 L20.2,33.4 C21.4,33.8 22.7,34 24,34 C30.6,34 36,29.1 36,23 C36,16.9 30.6,12 24,12 Z" />
+</vector>

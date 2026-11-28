@@ -40,6 +40,16 @@ pub struct Mitm {
     server: Arc<ServerConfig>,
     client: TlsConnector,
     passthrough: Mutex<HashMap<String, Instant>>,
+    health: Mutex<Health>,
+}
+
+/// What the phone did with our certificates, for the app's status row (see `status`).
+#[derive(Default)]
+struct Health {
+    ok_at: Option<Instant>,
+    rejected_at: Option<Instant>,
+    /// A handshake succeeded since the passthrough list was last cleared.
+    ok_since_clear: bool,
 }
 
 /// The Mozilla root store: upstream certificates are always verified against it.
@@ -150,7 +160,7 @@ impl Mitm {
         server.ticketer = provider::Ticketer::new()?; // resumption: fewer handshake bytes on the phone link
         let mut client = ClientConfig::builder_with_provider(p).with_safe_default_protocol_versions()?.with_root_certificates(upstream_roots).with_no_client_auth();
         client.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Mitm { ca_der, server: Arc::new(server), client: TlsConnector::from(Arc::new(client)), passthrough: Mutex::default() })
+        Ok(Mitm { ca_der, server: Arc::new(server), client: TlsConnector::from(Arc::new(client)), passthrough: Mutex::default(), health: Mutex::default() })
     }
 
     fn passed_through(&self, host: &str) -> bool {
@@ -159,12 +169,41 @@ impl Mitm {
         p.contains_key(host)
     }
 
+    /// The phone accepted our certificate. If nothing had been accepted since the passthrough list was
+    /// last cleared, the hosts on it were most likely rejected because the CA wasn't trusted yet (not
+    /// installed, or a server bug): now that it is, they are intercepted again. Hosts of apps that
+    /// really pin certificates fail once more and go back on the list.
+    fn accepted(&self) {
+        let mut h = self.health.lock().unwrap();
+        h.ok_at = Some(Instant::now());
+        if !std::mem::replace(&mut h.ok_since_clear, true) {
+            let mut p = self.passthrough.lock().unwrap();
+            if !p.is_empty() {
+                log::info!("https: the phone accepts the certificate: {} passed-through host(s) are intercepted again", p.len());
+                p.clear();
+            }
+        }
+    }
+
+    /// Clears the passthrough list (the app saved its settings, e.g. after installing the CA).
+    pub fn reset_passthrough(&self) {
+        self.passthrough.lock().unwrap().clear();
+        self.health.lock().unwrap().ok_since_clear = false;
+    }
+
+    /// Seconds since the phone last accepted / rejected our certificate (None = not since the start).
+    pub fn status(&self) -> (Option<u64>, Option<u64>) {
+        let h = self.health.lock().unwrap();
+        let ago = |t: Option<Instant>| t.map(|t| t.elapsed().as_secs());
+        (ago(h.ok_at), ago(h.rejected_at))
+    }
+
     fn pass(&self, host: &str, why: &str) {
         log::info!("https {host}: not intercepted for 24 h ({why})");
         self.passthrough.lock().unwrap().insert(host.to_owned(), Instant::now());
     }
 
-    pub async fn serve_conn<S>(self: Arc<Self>, mut flow: S, dst: SocketAddr, cfg: Arc<RwLock<ProxyCfg>>)
+    pub async fn serve_conn<S>(self: Arc<Self>, mut flow: S, dst: SocketAddr, cfg: Arc<RwLock<ProxyCfg>>, app: u16)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -175,7 +214,7 @@ impl Mitm {
         let Some((sni, name)) = sni.filter(|s| !self.passed_through(s)).and_then(|s| Some((s.clone(), ServerName::try_from(s).ok()?)))
         else {
             crate::activity::site(&host, "https");
-            return relay(flow, dst, &host, crate::activity::Kind::Encrypted).await;
+            return relay(flow, dst, &host, crate::activity::Kind::Encrypted, app).await;
         };
         // logged as "https, decrypted" by the proxy at the first request, once decryption actually works
         let up = Arc::new(Upstream::tls(dst, self.client.clone(), name));
@@ -189,9 +228,17 @@ impl Mitm {
         let started = Instant::now();
         let tls = match TlsAcceptor::from(self.server.clone()).accept(flow).await {
             Ok(t) => t,
-            Err(e) => return self.pass(&sni, &format!("phone rejected the certificate: {e}")),
+            Err(e) => {
+                // an alert from the phone is a verdict on our certificate; a dropped connection isn't
+                let alert = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()).is_some_and(|r| matches!(r, rustls::Error::AlertReceived(_)));
+                if alert {
+                    self.health.lock().unwrap().rejected_at = Some(Instant::now());
+                }
+                return self.pass(&sni, &format!("phone rejected the certificate: {e}"));
+            }
         };
-        if proxy::serve(tls, up, cfg, false).await == 0 && started.elapsed() < Duration::from_secs(2) {
+        self.accepted();
+        if proxy::serve(tls, up, cfg, false, app).await == 0 && started.elapsed() < Duration::from_secs(2) {
             self.pass(&sni, "closed right after the handshake, probably certificate pinning");
         }
     }
@@ -224,9 +271,9 @@ pub(crate) async fn client_hello<S: AsyncRead + Unpin>(s: &mut S) -> std::io::Re
 }
 
 /// Relays a connection untouched; what comes from the site counts as `kind` for `host` in the usage numbers.
-pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(mut flow: S, dst: SocketAddr, host: &str, kind: crate::activity::Kind) {
+pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(mut flow: S, dst: SocketAddr, host: &str, kind: crate::activity::Kind, app: u16) {
     match tokio::time::timeout(Duration::from_secs(20), TcpStream::connect(dst)).await {
-        Ok(Ok(up)) => match tokio::io::copy_bidirectional(&mut flow, &mut crate::activity::Metered { inner: up, host: host.to_owned(), kind }).await {
+        Ok(Ok(up)) => match tokio::io::copy_bidirectional(&mut flow, &mut crate::activity::Metered { inner: up, host: host.to_owned(), kind, app }).await {
             Ok((sent, got)) => log::debug!(
                 "tcp {dst} closed: ↓ {} ↑ {}",
                 crate::activity::size(got),
@@ -329,8 +376,35 @@ mod tests {
     fn flow(m: &Arc<Mitm>, dst: SocketAddr) -> tokio::io::DuplexStream {
         let (phone, server) = tokio::io::duplex(1 << 16);
         let cfg = Arc::new(RwLock::new(ProxyCfg { enabled: true, quality: 30, max_dim: 320, https: true, video_kbps: 0 }));
-        tokio::spawn(m.clone().serve_conn(server, dst, cfg));
+        tokio::spawn(m.clone().serve_conn(server, dst, cfg, 0));
         phone
+    }
+
+    /// Rejected while the CA wasn't trusted, accepted once it is: the rejected hosts are intercepted again.
+    #[tokio::test]
+    async fn trusting_the_ca_ends_the_passthrough_of_hosts_rejected_before() {
+        let dir = crate::store::tests::tmpdir("mitm-trust");
+        let (good, good_roots) = origin(&["a.test", "b.test"]).await;
+        let m = Arc::new(Mitm::load_or_create(&dir, good_roots.clone()).unwrap());
+        let name = |s: &str| ServerName::try_from(s.to_owned()).unwrap();
+        assert_eq!(m.status(), (None, None));
+
+        // CA not installed yet: rejected, so a.test is passed through
+        assert!(connector(good_roots, b"http/1.1").connect(name("a.test"), flow(&m, good)).await.is_err());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(m.passed_through("a.test") && m.status().0.is_none() && m.status().1.is_some());
+
+        // installed: the first accepted handshake clears the list
+        let mut ours = RootCertStore::empty();
+        ours.add(m.ca_der.clone().into()).unwrap();
+        let _t = connector(ours, b"http/1.1").connect(name("b.test"), flow(&m, good)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await; // the server side finishes the handshake last
+        assert_eq!((m.passed_through("a.test"), m.status().0.is_some()), (false, true));
+
+        // Save clears it too
+        m.pass("a.test", "test");
+        m.reset_passthrough();
+        assert!(!m.passed_through("a.test"));
     }
 
     /// A CA created under an older name still signs leaves the phone accepts.
@@ -402,6 +476,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let t = connector(good_roots, b"http/1.1").connect(name("pin.test"), flow(&m, good)).await.unwrap();
         assert_eq!(proxy::tests::get(t, "pin.test", "/a.jpg").await.1.len(), orig.len());
+
+        // the CA was trusted before the pinned app's rejection: the list is not cleared by a later success
+        let (ok, rejected) = m.status();
+        assert!(ok.is_some() && rejected.is_some());
+        let _t = connector(ours.clone(), b"http/1.1").connect(name("img.test"), flow(&m, good)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(m.passed_through("pin.test"));
 
         // the CA survives a restart
         assert_eq!(Mitm::load_or_create(&dir, web_roots()).unwrap().ca_der, m.ca_der);

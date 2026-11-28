@@ -15,8 +15,10 @@ extern int wgGetSocketV4(int handle);
 extern int wgGetSocketV6(int handle);
 extern char *wgGetConfig(int handle);
 extern char *wgVersion();
+extern char *wgAppUsage(int handle);
 
-/* squeezeVPN: Go asks GoBackend.plainFlow() about each new connection (see mark/). */
+/* squeezeVPN: Go asks GoBackend.plainFlow() about each new connection (see mark/): the answer is
+ * uid*2 + untouched, -2 when unknown (count as unknown, decrypt). */
 static JavaVM *svpn_vm;
 static jclass svpn_backend;
 static jmethodID svpn_plain_flow;
@@ -32,7 +34,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
 	c = (*env)->FindClass(env, "com/wireguard/android/backend/GoBackend");
 	if (c) {
 		svpn_backend = (*env)->NewGlobalRef(env, c);
-		svpn_plain_flow = (*env)->GetStaticMethodID(env, c, "plainFlow", "(IIIII)Z");
+		svpn_plain_flow = (*env)->GetStaticMethodID(env, c, "plainFlow", "(IIIII)I");
 	}
 	if ((*env)->ExceptionCheck(env))
 		(*env)->ExceptionClear(env);
@@ -45,16 +47,16 @@ int svpn_plain(int proto, uint32_t src, uint32_t dst, int sport, int dport)
 	int attached = 0, ret;
 
 	if (!svpn_vm || !svpn_backend || !svpn_plain_flow)
-		return 0;
+		return -2;
 	if ((*svpn_vm)->GetEnv(svpn_vm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
 		if ((*svpn_vm)->AttachCurrentThread(svpn_vm, &env, NULL) != JNI_OK)
-			return 0;
+			return -2;
 		attached = 1;
 	}
-	ret = (*env)->CallStaticBooleanMethod(env, svpn_backend, svpn_plain_flow, proto, (jint)src, (jint)dst, sport, dport);
+	ret = (*env)->CallStaticIntMethod(env, svpn_backend, svpn_plain_flow, proto, (jint)src, (jint)dst, sport, dport);
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionClear(env);
-		ret = 0;
+		ret = -2;
 	}
 	if (attached)
 		(*svpn_vm)->DetachCurrentThread(svpn_vm);
@@ -102,6 +104,18 @@ JNIEXPORT jstring JNICALL Java_com_wireguard_android_backend_GoBackend_wgGetConf
 		return NULL;
 	ret = (*env)->NewStringUTF(env, config);
 	free(config);
+	return ret;
+}
+
+/* squeezeVPN: per-app byte counts, "uid:rx:tx;…" */
+JNIEXPORT jstring JNICALL Java_com_wireguard_android_backend_GoBackend_wgAppUsage(JNIEnv *env, jclass c, jint handle)
+{
+	jstring ret;
+	char *usage = wgAppUsage(handle);
+	if (!usage)
+		return NULL;
+	ret = (*env)->NewStringUTF(env, usage);
+	free(usage);
 	return ret;
 }
 

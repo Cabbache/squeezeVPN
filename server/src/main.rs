@@ -150,6 +150,7 @@ async fn run(data: PathBuf) -> Result<()> {
     let proxy = app.proxy.clone();
     let mitm = Arc::new(mitm::Mitm::load_or_create(&data, mitm::web_roots())?);
     let _ = app.ca.set(mitm.ca_der.clone());
+    let _ = app.mitm.set(mitm.clone());
     log::info!("https interception {}", if proxy.read().unwrap().https { "on" } else { "off (enable it in the app)" });
     tokio::spawn(async move {
         if let Err(e) = tunnel::serve(wg, wg_key, phone_key, proxy, Some(mitm), tunnel::public).await {

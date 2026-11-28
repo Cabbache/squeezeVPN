@@ -24,6 +24,8 @@ object T {
     const val PUSH_HELLO = 9
     const val PING = 10
     const val MUTE = 11
+    const val STATUS = 12
+    const val STATUS_REPLY = 15 // types are 5 bits (0–31) and 16–31 are taken
     const val SUMMARY = 16
     const val RECORDS = 17
     const val SENT = 18
@@ -96,6 +98,20 @@ class Buf {
     fun str(s: String) = bytes(s.toByteArray(Charsets.UTF_8))
     fun raw(b: ByteArray) = apply { out.write(b) }
     fun toBytes(): ByteArray = out.toByteArray()
+}
+
+/** What the server sees of HTTPS shrinking (STATUS_REPLY): seconds since the phone last accepted /
+ *  rejected our certificate (null = not since the server started), web images shrunk since then. */
+data class HttpsStatus(val httpsOn: Boolean, val okAgo: Long?, val rejectedAgo: Long?, val images: Long) {
+    companion object {
+        fun parse(body: ByteArray): HttpsStatus {
+            val r = Rd(body)
+            val on = r.u8() == 1
+            val ok = r.uv()
+            val rejected = r.uv()
+            return HttpsStatus(on, if (ok == 0L) null else ok - 1, if (rejected == 0L) null else rejected - 1, r.uv())
+        }
+    }
 }
 
 class Rd(val b: ByteArray, var p: Int = 0, private val end: Int = b.size) {

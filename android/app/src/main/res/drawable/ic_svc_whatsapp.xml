@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Our own WhatsApp-style icon (not the WhatsApp logo): a green circle with a speech bubble. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="72dp"
+    android:height="72dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path android:fillColor="#25D366" android:pathData="M24,0 a24,24 0 1,0 0.01,0 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,11 C16.3,11 10,16.4 10,23 C10,26.6 11.9,29.8 14.9,32 L13.5,37.5 L19.3,34.3 C20.8,34.8 22.4,35 24,35 C31.7,35 38,29.6 38,23 C38,16.4 31.7,11 24,11 Z" />
+    <path android:fillColor="#25D366" android:pathData="M17,23 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z M21.8,23 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z M26.6,23 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z" />
+</vector>

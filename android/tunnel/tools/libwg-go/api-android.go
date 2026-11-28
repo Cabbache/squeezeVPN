@@ -52,6 +52,7 @@ func (l AndroidLogger) Printf(format string, args ...interface{}) {
 type TunnelHandle struct {
 	device *device.Device
 	uapi   net.Listener
+	marks  *mark.Tun // squeezeVPN: per-app byte counts
 }
 
 var tunnelHandles map[int32]TunnelHandle
@@ -93,7 +94,8 @@ func wgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
 
 	logger.Verbosef("Attaching to interface %v", name)
 	// squeezeVPN: connections of apps whose traffic stays untouched are marked for the server (mark/)
-	device := device.NewDevice(mark.New(tun, plainFlow), conn.NewStdNetBind(), logger)
+	marks := mark.New(tun, plainFlow)
+	device := device.NewDevice(marks, conn.NewStdNetBind(), logger)
 
 	err = device.IpcSet(settings)
 	if err != nil {
@@ -147,7 +149,7 @@ func wgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
 		device.Close()
 		return -1
 	}
-	tunnelHandles[i] = TunnelHandle{device: device, uapi: uapi}
+	tunnelHandles[i] = TunnelHandle{device: device, uapi: uapi, marks: marks}
 	return i
 }
 
@@ -231,11 +233,28 @@ func wgVersion() *C.char {
 
 func main() {}
 
-// plainFlow asks the app (GoBackend.plainFlow, through jni.c) whether a new connection belongs to an
-// app whose traffic the server must leave untouched.
-func plainFlow(proto byte, src, dst [4]byte, sport, dport uint16) bool {
+// plainFlow asks the app (GoBackend.plainFlow, through jni.c) which app a new connection belongs to
+// and whether the server must leave its traffic untouched. The answer is uid*2 + untouched (uid -1 =
+// not known).
+func plainFlow(proto byte, src, dst [4]byte, sport, dport uint16) (int, bool) {
 	ip := func(a [4]byte) C.uint32_t {
 		return C.uint32_t(uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3]))
 	}
-	return C.svpn_plain(C.int(proto), ip(src), ip(dst), C.int(sport), C.int(dport)) != 0
+	v := int(C.svpn_plain(C.int(proto), ip(src), ip(dst), C.int(sport), C.int(dport)))
+	return v >> 1, v&1 == 1
+}
+
+// squeezeVPN: bytes each app received and sent since the tunnel started, as "uid:rx:tx;…".
+//
+//export wgAppUsage
+func wgAppUsage(tunnelHandle int32) *C.char {
+	handle, ok := tunnelHandles[tunnelHandle]
+	if !ok || handle.marks == nil {
+		return nil
+	}
+	var b strings.Builder
+	for uid, c := range handle.marks.Usage() {
+		fmt.Fprintf(&b, "%d:%d:%d;", uid, c[0], c[1])
+	}
+	return C.CString(b.String())
 }

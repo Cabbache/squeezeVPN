@@ -28,9 +28,15 @@ pub const T_USAGE: u8 = 8;
 pub const T_PUSH_HELLO: u8 = 9;
 /// Keepalive in a push session (empty); the server answers T_PONG.
 pub const T_PING: u8 = 10;
-/// Turn a chat's notifications off/on (a mute set in our app). Body: varint client_id, varint chat,
-/// u8 muted. Answered with T_ACK.
+/// A chat's setting in our app. Body: varint client_id, varint chat, u8 level (0 = notifications on,
+/// 1 = muted, 2 = ignored: no notifications and left out of CHECK). Answered with T_ACK.
 pub const T_MUTE: u8 = 11;
+/// Is HTTPS shrinking working? Empty body; answered with T_STATUS_REPLY.
+pub const T_STATUS: u8 = 12;
+/// The answer to T_STATUS (types are 5 bits, 0–31, and 16–31 are taken): u8 https on; varints:
+/// seconds since the phone last accepted our certificate + 1, since it last rejected it + 1 (0 = not
+/// since the server started), web images shrunk since the server started.
+pub const T_STATUS_REPLY: u8 = 15;
 // server -> phone
 pub const T_SUMMARY: u8 = 16;
 pub const T_RECORDS: u8 = 17;
@@ -99,6 +105,7 @@ pub const PACKET_OVERHEAD: usize = 1 + 16;
 pub const CHUNK_SIZE: usize = 1140;
 
 pub fn hdr(t: u8, codec: u8) -> u8 {
+    debug_assert!(t < 32 && codec < 8, "type {t} / codec {codec} doesn't fit the header byte");
     (t << 3) | (codec & 7)
 }
 pub fn split_hdr(b: u8) -> (u8, u8) {

@@ -33,6 +33,12 @@ struct Activity {
 }
 
 static ACT: LazyLock<Activity> = LazyLock::new(Activity::default);
+/// Web images re-encoded since the server started (the app's HTTPS status row).
+static IMAGES: AtomicU64 = AtomicU64::new(0);
+
+pub fn images_shrunk() -> u64 {
+    IMAGES.load(Relaxed)
+}
 
 /// Lifetime totals for the app's "Data saved" button, kept in `data/stats.bin`.
 #[derive(Default)]
@@ -212,6 +218,8 @@ pub struct Site {
     pub streams: u64,
     pub bytes: [u64; KINDS],
     pub saved: [u64; KINDS],
+    /// Bytes to the phone per app (the low 16 bits of its uid, from the phone's source address).
+    pub apps: HashMap<u16, u64>,
 }
 
 impl Site {
@@ -247,12 +255,20 @@ fn with_site(host: &str, f: impl FnOnce(&mut Site)) -> String {
 
 /// `bytes` of `kind` went to the phone from `host` (`saved`: what shrinking removed from them).
 pub fn add(host: &str, kind: Kind, bytes: u64, saved: u64) {
+    add_app(0, host, kind, bytes, saved)
+}
+
+/// Like `add`, for the phone app `app` (0 = not known).
+pub fn add_app(app: u16, host: &str, kind: Kind, bytes: u64, saved: u64) {
     if bytes == 0 && saved == 0 {
         return;
     }
     let name = with_site(host, |s| {
         s.bytes[kind as usize] += bytes;
         s.saved[kind as usize] += saved;
+        if app != 0 && bytes > 0 {
+            *s.apps.entry(app).or_default() += bytes;
+        }
     });
     *SITES.lock().unwrap().minute.entry((name, kind)).or_default() += bytes;
 }
@@ -262,7 +278,12 @@ pub fn stream(host: &str) {
     with_site(host, |s| s.streams += 1);
 }
 
-/// Totals and the `limit` biggest sites, as varints (the T_USAGE_REPLY body and `data/stats.bin`).
+/// Sites kept per app in the usage reply.
+const APP_SITES: usize = 15;
+
+/// Totals and the `limit` biggest sites, as varints (the T_USAGE_REPLY body and `data/stats.bin`),
+/// then per app (by its uid's low 16 bits) its biggest sites: varint apps; per app: varint app,
+/// varint n, n × (str site, varint bytes). Older readers stop before that part.
 pub fn usage(limit: usize) -> Vec<u8> {
     use crate::wire::{put_bytes, put_uv};
     let mut b = TOTALS.encode();
@@ -280,6 +301,23 @@ pub fn usage(limit: usize) -> Vec<u8> {
             b.push(k as u8);
             put_uv(&mut b, site.bytes[k as usize]);
             put_uv(&mut b, site.saved[k as usize]);
+        }
+    }
+    let mut per_app: HashMap<u16, Vec<(&String, u64)>> = HashMap::new();
+    for (name, site) in s.sites.iter() {
+        for (&app, &bytes) in &site.apps {
+            per_app.entry(app).or_default().push((name, bytes));
+        }
+    }
+    put_uv(&mut b, per_app.len() as u64);
+    for (app, mut list) in per_app {
+        list.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        list.truncate(APP_SITES);
+        put_uv(&mut b, app as u64);
+        put_uv(&mut b, list.len() as u64);
+        for (name, bytes) in list {
+            put_bytes(&mut b, name.as_bytes());
+            put_uv(&mut b, bytes);
         }
     }
     b
@@ -300,6 +338,19 @@ fn decode_sites(b: &mut &[u8]) -> anyhow::Result<HashMap<String, Site>> {
             }
         }
         out.insert(name, site);
+    }
+    // per app (newer data only): back into the sites
+    if !b.is_empty() {
+        for _ in 0..get_uv(b)? {
+            let app = get_uv(b)? as u16;
+            for _ in 0..get_uv(b)? {
+                let name = String::from_utf8_lossy(get_bytes(b)?).into_owned();
+                let bytes = get_uv(b)?;
+                if let Some(site) = out.get_mut(&name) {
+                    site.apps.insert(app, bytes);
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -361,6 +412,7 @@ pub fn page(method: &str, host: &str, path: &str, status: u16, len: Option<u64>)
 /// An image re-encoded for the phone.
 pub fn image(host: &str, path: &str, from: &str, to: &str, before: u64, after: u64) {
     ACT.images.fetch_add(1, Relaxed);
+    IMAGES.fetch_add(1, Relaxed);
     ACT.img_before.fetch_add(before, Relaxed);
     ACT.img_after.fetch_add(after, Relaxed);
     TOTALS.add(&TOTALS.img_before, before);
@@ -445,6 +497,8 @@ pub struct Metered<S> {
     pub inner: S,
     pub host: String,
     pub kind: Kind,
+    /// The phone app (0 = not known).
+    pub app: u16,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
@@ -453,7 +507,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
         let r = Pin::new(&mut self.inner).poll_read(cx, buf);
         let n = (buf.filled().len() - before) as u64;
         if n > 0 {
-            add(&self.host, self.kind, n, 0);
+            add_app(self.app, &self.host, self.kind, n, 0);
         }
         r
     }
@@ -540,11 +594,29 @@ mod tests {
         add("i.usage-test.org", Kind::Images, 900 << 10, 3 << 20);
         stream("usage-test.org");
         add("small-usage-test.org", Kind::Scripts, 10, 0);
+        // per app: the browser (uid 10123) and another app (10200) on the same site
+        add_app(10123, "cdn.app-usage-test.org", Kind::Scripts, 7000, 0);
+        add_app(10123, "app-usage-test.org", Kind::Pages, 1000, 0);
+        add_app(10200, "app-usage-test.org", Kind::Data, 50, 0);
         let b = usage(usize::MAX);
         let mut rest = Totals::default().decode(&b);
         let sites = decode_sites(&mut rest).unwrap();
         let t = &sites["usage-test.org"];
         assert_eq!((t.bytes[Kind::Video as usize], t.saved[Kind::Images as usize], t.streams), (5 << 20, 3 << 20, 1));
+        let a = &sites["app-usage-test.org"].apps;
+        assert_eq!((a[&10123], a[&10200]), (8000, 50), "per-app bytes survive a restart");
+        assert!(rest.is_empty());
+        // data from before per-app counting (no app part) still loads
+        let mut old = Vec::new();
+        crate::wire::put_uv(&mut old, 1);
+        crate::wire::put_bytes(&mut old, b"old.example");
+        crate::wire::put_uv(&mut old, 3); // streams
+        crate::wire::put_uv(&mut old, 1);
+        old.push(Kind::Pages as u8);
+        crate::wire::put_uv(&mut old, 100);
+        crate::wire::put_uv(&mut old, 0);
+        let old_sites = decode_sites(&mut &old[..]).unwrap();
+        assert_eq!((old_sites["old.example"].streams, old_sites["old.example"].apps.len()), (3, 0));
         // ranked: the limit keeps the biggest
         let one = usage(1);
         let mut top = Totals::default().decode(&one);

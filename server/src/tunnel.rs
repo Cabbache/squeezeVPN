@@ -24,6 +24,28 @@ pub const PHONE_IP: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 2);
 /// Connections of apps the user set to "untouched" come from this address instead (the phone's
 /// WireGuard library marks them, android/tunnel/tools/libwg-go/mark): relayed as is, never decrypted.
 pub const PHONE_IP_PLAIN: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 3);
+
+/// Who a connection from the phone belongs to, from its source address (set by the phone's WireGuard
+/// fork, android/tunnel/tools/libwg-go/mark): (app, untouched). 10.9.X.Y is the app with uid & 0xFFFF
+/// = X*256+Y, 10.10.X.Y the same app set to "untouched"; PHONE_IP / PHONE_IP_PLAIN when the phone
+/// doesn't know the app (app 0). None: not the phone.
+pub fn who(src: Ipv4Addr) -> Option<(u16, bool)> {
+    let o = src.octets();
+    match (o[0], o[1]) {
+        _ if src == PHONE_IP => Some((0, false)),
+        _ if src == PHONE_IP_PLAIN => Some((0, true)),
+        (10, 9) => Some((u16::from_be_bytes([o[2], o[3]]), false)),
+        (10, 10) => Some((u16::from_be_bytes([o[2], o[3]]), true)),
+        _ => None,
+    }
+}
+
+fn who_ip(a: IpAddr) -> (u16, bool) {
+    match a {
+        IpAddr::V4(v4) => who(v4).unwrap_or((0, false)),
+        IpAddr::V6(_) => (0, false),
+    }
+}
 /// wireguard-android's default tunnel MTU.
 const MTU: u16 = 1280;
 /// Big enough for any IP packet plus WireGuard's 32-byte overhead.
@@ -128,7 +150,7 @@ pub async fn serve(
                         TunnResult::WriteToNetwork(p) => replies.push(p.to_vec()),
                         TunnResult::WriteToTunnelV4(p, src) => {
                             set_endpoint(&ep, from);
-                            if (src == PHONE_IP || src == PHONE_IP_PLAIN) && !p.is_empty() {
+                            if who(src).is_some() && !p.is_empty() {
                                 let _ = to_stack.try_send(p.to_vec()); // full queue = dropped packet
                             }
                             break;
@@ -199,17 +221,17 @@ pub async fn serve(
                     continue;
                 }
                 activity::conn();
-                let plain = flow.local_addr().ip() == IpAddr::V4(PHONE_IP_PLAIN);
+                let (app, plain) = who_ip(flow.local_addr().ip());
                 let mut flow = activity::Counted(flow);
                 let proxy = proxy.clone();
                 let route = tcp_route(dst.port(), plain, proxy.read().unwrap().https, mitm.is_some());
                 if route == TcpRoute::Mitm && let Some(m) = &mitm {
-                    tokio::spawn(m.clone().serve_conn(flow, dst, proxy));
+                    tokio::spawn(m.clone().serve_conn(flow, dst, proxy, app));
                     continue;
                 }
                 tokio::spawn(async move {
                     match route {
-                        TcpRoute::HttpProxy => crate::proxy::serve_conn(flow, dst, proxy).await,
+                        TcpRoute::HttpProxy => crate::proxy::serve_conn(flow, dst, proxy, app).await,
                         TcpRoute::TlsRelay => {
                             // not decrypted: read the TLS hello only to learn the site's name, then relay as is
                             let Ok((hello, sni)) = crate::mitm::client_hello(&mut flow).await else { return };
@@ -217,13 +239,13 @@ pub async fn serve(
                             activity::site(&host, if plain { "https, untouched: app setting" } else { "https" });
                             activity::stream(&host);
                             let flow = crate::mitm::Prefixed::new(hello, flow);
-                            crate::mitm::relay(flow, dst, &host, activity::Kind::Encrypted).await
+                            crate::mitm::relay(flow, dst, &host, activity::Kind::Encrypted, app).await
                         }
                         _ => {
                             let host = dst.ip().to_string();
                             activity::site(&dst.to_string(), if plain { "tcp, untouched: app setting" } else { "tcp" });
                             activity::stream(&host);
-                            crate::mitm::relay(flow, dst, &host, activity::Kind::Tcp).await
+                            crate::mitm::relay(flow, dst, &host, activity::Kind::Tcp, app).await
                         }
                     }
                 });
@@ -232,7 +254,7 @@ pub async fn serve(
                 let dst = flow.peer_addr();
                 // HTTP/3 can't be intercepted: dropping it makes browsers fall back to HTTPS over TCP.
                 // Apps left untouched keep it.
-                let plain = flow.local_addr().ip() == IpAddr::V4(PHONE_IP_PLAIN);
+                let (app, plain) = who_ip(flow.local_addr().ip());
                 if dst.port() == 443 && !plain && proxy.read().unwrap().https && mitm.is_some() {
                     continue;
                 }
@@ -247,7 +269,7 @@ pub async fn serve(
                         activity::site(&dst.to_string(), kind.name());
                     }
                     activity::stream(&host);
-                    tokio::spawn(relay_udp(flow, dst, host, kind));
+                    tokio::spawn(relay_udp(flow, dst, host, kind, app));
                 } else {
                     log::debug!("tunnel: refused udp to {dst}");
                 }
@@ -270,7 +292,7 @@ enum TcpRoute {
     Relay,
 }
 
-/// `plain`: the connection comes from an app the user set to "untouched" (PHONE_IP_PLAIN).
+/// `plain`: the connection comes from an app the user set to "untouched" (see `who`).
 fn tcp_route(port: u16, plain: bool, https: bool, have_mitm: bool) -> TcpRoute {
     match port {
         443 if !plain && https && have_mitm => TcpRoute::Mitm,
@@ -281,7 +303,7 @@ fn tcp_route(port: u16, plain: bool, https: bool, have_mitm: bool) -> TcpRoute {
 }
 
 /// One UDP flow (DNS, QUIC, …) relayed through an ordinary socket until ipstack's idle timeout ends it.
-async fn relay_udp(mut flow: IpStackUdpStream, dst: SocketAddr, host: String, kind: activity::Kind) {
+async fn relay_udp(mut flow: IpStackUdpStream, dst: SocketAddr, host: String, kind: activity::Kind, app: u16) {
     let Ok(up) = UdpSocket::bind(if dst.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await else { return };
     if up.connect(dst).await.is_err() {
         return;
@@ -303,7 +325,7 @@ async fn relay_udp(mut flow: IpStackUdpStream, dst: SocketAddr, host: String, ki
                 if let Ok(n) = r {
                     got += n as u64;
                     activity::bytes(n as u64, 0);
-                    activity::add(&host, kind, n as u64, 0);
+                    activity::add_app(app, &host, kind, n as u64, 0);
                     if flow.write(&b[..n]).await.is_err() {
                         break;
                     }
@@ -476,6 +498,16 @@ mod tests {
         assert_eq!(tcp_route(5222, false, true, true), Relay);
     }
 
+    #[test]
+    fn the_source_address_tells_the_app() {
+        assert_eq!(who(PHONE_IP), Some((0, false)));
+        assert_eq!(who(PHONE_IP_PLAIN), Some((0, true)));
+        assert_eq!(who(Ipv4Addr::new(10, 9, 39, 16)), Some((10000, false)));
+        assert_eq!(who(Ipv4Addr::new(10, 10, 105, 203)), Some((0x69CB, true)));
+        assert_eq!(who(Ipv4Addr::new(10, 8, 0, 9)), None);
+        assert_eq!(who(Ipv4Addr::new(192, 168, 1, 2)), None);
+    }
+
     // multi-threaded: ipstack blocks (block_in_place) when a TCP flow is dropped
     #[tokio::test(flavor = "multi_thread")]
     async fn marked_address_is_served_and_answered() {
@@ -489,7 +521,9 @@ mod tests {
         });
         let mut phone = Phone::start(|_| true).await;
         let IpAddr::V4(d) = addr.ip() else { unreachable!() };
-        for (src, ok) in [(PHONE_IP_PLAIN, true), (Ipv4Addr::new(10, 8, 0, 9), false)] {
+        let app = Ipv4Addr::new(10, 9, 39, 16); // uid 10000
+        let untouched_app = Ipv4Addr::new(10, 10, 39, 16);
+        for (src, ok) in [(PHONE_IP_PLAIN, true), (app, true), (untouched_app, true), (Ipv4Addr::new(10, 8, 0, 9), false), (Ipv4Addr::new(10, 11, 0, 1), false)] {
             let mut v = Vec::new();
             PacketBuilder::ipv4(src.octets(), d.octets(), 64).udp(40000, addr.port()).write(&mut v, b"marked").unwrap();
             phone.send_ip(&v).await;

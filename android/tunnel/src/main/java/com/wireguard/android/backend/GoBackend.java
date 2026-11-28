@@ -74,25 +74,37 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * squeezeVPN: called from native code (jni.c) for each new TCP/UDP connection. True = the app
-     * that owns it is to be left untouched. Anything unknown or failing means false (decrypt).
+     * squeezeVPN: called from native code (jni.c) for each new TCP/UDP connection. Returns the uid of
+     * the app that owns it times two, plus 1 if its traffic is to be left untouched; -2 if the owner
+     * isn't known (counted as unknown, decrypted).
      */
     @SuppressWarnings("unused")
-    private static boolean plainFlow(final int proto, final int src, final int dst, final int sport, final int dport) {
+    private static int plainFlow(final int proto, final int src, final int dst, final int sport, final int dport) {
         final UidFilter f = uidFilter;
         final Context ctx = appContext;
-        if (f == null || ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
-            return false;
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
+            return -2;
         try {
             final android.net.ConnectivityManager cm = ctx.getSystemService(android.net.ConnectivityManager.class);
             final int uid = cm.getConnectionOwnerUid(proto,
                     new java.net.InetSocketAddress(InetAddress.getByAddress(ipv4(src)), sport),
                     new java.net.InetSocketAddress(InetAddress.getByAddress(ipv4(dst)), dport));
-            return uid != android.os.Process.INVALID_UID && f.untouched(uid);
+            if (uid == android.os.Process.INVALID_UID)
+                return -2;
+            return uid * 2 + (f != null && f.untouched(uid) ? 1 : 0);
         } catch (final Throwable e) {
             Log.w(TAG, "plainFlow: " + e);
-            return false;
+            return -2;
         }
+    }
+
+    /**
+     * squeezeVPN: bytes each app received and sent through the running tunnel since it started, as
+     * "uid:rx:tx;…" (uid -1 = DNS and anything whose app isn't known), or null if no tunnel is up.
+     */
+    @Nullable
+    public String getAppUsage() {
+        return currentTunnelHandle == -1 ? null : wgAppUsage(currentTunnelHandle);
     }
 
     private static byte[] ipv4(final int a) {
@@ -127,6 +139,8 @@ public final class GoBackend implements Backend {
     private static native int wgTurnOn(String ifName, int tunFd, String settings);
 
     private static native String wgVersion();
+
+    @Nullable private static native String wgAppUsage(int handle);
 
     /**
      * Method to get the names of running tunnels.
