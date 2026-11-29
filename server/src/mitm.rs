@@ -231,9 +231,11 @@ impl Mitm {
             Err(e) => {
                 // an alert from the phone is a verdict on our certificate; a dropped connection isn't
                 let alert = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()).is_some_and(|r| matches!(r, rustls::Error::AlertReceived(_)));
-                if alert {
-                    self.health.lock().unwrap().rejected_at = Some(Instant::now());
+                if !alert {
+                    log::debug!("https {sni}: handshake ended early ({e})"); // e.g. a connection the browser no longer needed
+                    return;
                 }
+                self.health.lock().unwrap().rejected_at = Some(Instant::now());
                 return self.pass(&sni, &format!("phone rejected the certificate: {e}"));
             }
         };
@@ -405,6 +407,30 @@ mod tests {
         m.pass("a.test", "test");
         m.reset_passthrough();
         assert!(!m.passed_through("a.test"));
+    }
+
+    /// A handshake the phone abandons (a connection the browser no longer needed, or a lost link) says
+    /// nothing about our certificate: the host stays intercepted.
+    #[tokio::test]
+    async fn an_abandoned_handshake_is_not_a_rejection() {
+        use tokio::io::AsyncWriteExt;
+        let dir = crate::store::tests::tmpdir("mitm-abandon");
+        let (good, good_roots) = origin(&["a.test"]).await;
+        let m = Arc::new(Mitm::load_or_create(&dir, good_roots.clone()).unwrap());
+        let cfg = ClientConfig::builder_with_provider(Arc::new(provider::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(good_roots)
+            .with_no_client_auth();
+        let mut hello = Vec::new();
+        rustls::ClientConnection::new(Arc::new(cfg), ServerName::try_from("a.test").unwrap()).unwrap().write_tls(&mut hello).unwrap();
+        let mut phone = flow(&m, good);
+        phone.write_all(&hello).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await; // our server hello is on its way
+        drop(phone);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!m.passed_through("a.test"));
+        assert_eq!(m.status(), (None, None));
     }
 
     /// A CA created under an older name still signs leaves the phone accepts.

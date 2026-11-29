@@ -172,6 +172,9 @@ async fn handle(mut req: Request<Incoming>, up: Arc<Upstream>, cfg: Arc<RwLock<P
     let (method, path) = (req.method().to_string(), req.uri().to_string());
     crate::activity::site(&host, if up.tls.is_some() { "https, decrypted" } else { "http" });
     let now = *cfg.read().unwrap();
+    // An image opened on its own (long-press → "Open image in new tab") comes as a page, not as part of
+    // one: the user wants to see it properly, so it is sent as the site has it.
+    let original = req.headers().get("sec-fetch-dest").is_some_and(|v| v == "document");
     // The browser re-checks an image we shrank: keep its copy if it is at least as good as the current
     // settings (asking the site whether the image changed), otherwise fetch it again in full.
     let mut keep: Option<HeaderValue> = None;
@@ -179,7 +182,7 @@ async fn handle(mut req: Request<Incoming>, up: Arc<Upstream>, cfg: Arc<RwLock<P
         let h = req.headers_mut();
         h.remove(IF_NONE_MATCH);
         h.remove(IF_MODIFIED_SINCE);
-        if t.at_least(&now) {
+        if t.at_least(&now) && !original {
             match t.orig {
                 Some(Validator::Etag(e)) => h.insert(IF_NONE_MATCH, e),
                 Some(Validator::Modified(m)) => h.insert(IF_MODIFIED_SINCE, m),
@@ -258,7 +261,10 @@ async fn handle(mut req: Request<Incoming>, up: Arc<Upstream>, cfg: Arc<RwLock<P
 
     let kind = crate::activity::kind_of(&ctype, &path);
     let cfg = now;
-    if !cfg.enabled || !eligible(&resp) {
+    if cfg.enabled && original && eligible(&resp) {
+        log::info!("image {host}{}: original (opened on its own)", crate::activity::short_path(&path));
+    }
+    if !cfg.enabled || original || !eligible(&resp) {
         let pace = if kind == crate::activity::Kind::Video && cfg.video_kbps > 0 {
             log::debug!("video {host}{} limited to {} kbit/s", crate::activity::short_path(&path), cfg.video_kbps);
             cfg.video_kbps as u64 * 1000 / 8
@@ -725,6 +731,23 @@ pub(crate) mod tests {
         let (r, _) = get_with(conn().await, &host, "/e.jpg", &jpeg).await;
         assert_eq!(r.headers()[ETAG], "\"v2\"");
         assert_eq!(r.headers()[CACHE_CONTROL], "max-age=31536000");
+    }
+
+    /// In a page an image is shrunk; opened on its own ("Open image in new tab") the site's original
+    /// comes, even when the browser re-checks the shrunk copy it has cached.
+    #[tokio::test]
+    async fn an_image_opened_on_its_own_comes_in_full() {
+        let (proxy, host, _) = proxy_with(35, 320).await;
+        let conn = || async { TcpStream::connect(proxy).await.unwrap() };
+        let full = crate::img::tests::sample_jpeg().len();
+
+        let (r, body) = get_with(conn().await, &host, "/e.jpg", &[("accept", "*/*"), ("sec-fetch-dest", "image")]).await;
+        assert!(body.len() < full, "shrunk in a page");
+        let tag = r.headers()[ETAG].to_str().unwrap().to_owned();
+
+        let (r, body) = get_with(conn().await, &host, "/e.jpg", &[("accept", "*/*"), ("sec-fetch-dest", "document"), ("if-none-match", &tag)]).await;
+        assert_eq!((r.status(), body.len()), (StatusCode::OK, full));
+        assert!(!r.headers()[ETAG].to_str().unwrap().contains("svpn"), "the site's own headers");
     }
 
     #[tokio::test]

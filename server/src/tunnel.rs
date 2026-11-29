@@ -129,6 +129,10 @@ pub async fn serve(
     // ipstack resends a lost segment only 3 times (1+2+4 s) and then drops it but keeps the connection:
     // on lossy Wi-Fi/mobile the page then hangs until the user reloads. 8 tries = about 4 min, like real TCP.
     tcp.max_retransmit_count = 8;
+    // ipstack's default 16 KB in flight caps a connection at 16 KB per round trip (80 KB/s at 200 ms).
+    // 64 KB is the most a peer can take without window scaling, which ipstack doesn't negotiate.
+    tcp.max_unacked_bytes = u16::MAX as u32;
+    tcp.read_buffer_size = u16::MAX as usize;
     cfg.with_tcp_config(tcp);
     cfg.udp_timeout(Duration::from_secs(180));
     let mut stack = IpStack::new(cfg, PacketDev { rx: stack_rx, tx: stack_tx });
@@ -464,6 +468,65 @@ mod tests {
         phone.send_ip(&tcp(tcp_addr, |b| b.ack(synack + 1), 1001, b"")).await;
         phone.send_ip(&tcp(tcp_addr, |b| b.ack(synack + 1).psh(), 1001, b"hello over tcp")).await;
         assert_eq!(phone.recv_tcp_payload().await, b"hello over tcp");
+    }
+
+    async fn echo_tcp_server() -> SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        a
+    }
+
+    /// The SYN-ACK's sequence number, or None if none came within `wait`.
+    async fn synack(phone: &mut Phone, wait: Duration) -> Option<u32> {
+        loop {
+            let p = phone.recv_ip(wait).await?;
+            if let Some(TransportSlice::Tcp(t)) = SlicedPacket::from_ip(&p).unwrap().transport
+                && t.syn()
+                && t.ack()
+            {
+                return Some(t.sequence_number());
+            }
+        }
+    }
+
+    /// Wi-Fi and mobile links lose packets. A lost last segment of a response must be resent by the
+    /// server on its own: the phone can't ask for data it never knew about, and the page would hang.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_segment_is_resent_without_the_phone_asking() {
+        let echo = echo_tcp_server().await;
+        let mut phone = Phone::start(|_| true).await;
+        phone.send_ip(&tcp(echo, |b| b.syn(), 1000, b"")).await;
+        let s = synack(&mut phone, Duration::from_secs(5)).await.expect("syn-ack");
+        phone.send_ip(&tcp(echo, |b| b.ack(s + 1), 1001, b"")).await;
+        phone.send_ip(&tcp(echo, |b| b.ack(s + 1).psh(), 1001, b"last bytes of a page")).await;
+        // the echo arrives, but the phone "loses" it: no ACK, nothing sent at all
+        assert_eq!(phone.recv_tcp_payload().await, b"last bytes of a page");
+        let started = std::time::Instant::now();
+        assert_eq!(phone.recv_tcp_payload().await, b"last bytes of a page", "resent");
+        assert!(started.elapsed() < Duration::from_secs(3), "resent after the 1 s timeout, took {:?}", started.elapsed());
+    }
+
+    /// A lost SYN-ACK: the phone sends its SYN again and must get an answer, or the connection never starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_syn_is_answered_again() {
+        let echo = echo_tcp_server().await;
+        let mut phone = Phone::start(|_| true).await;
+        phone.send_ip(&tcp(echo, |b| b.syn(), 1000, b"")).await;
+        let first = synack(&mut phone, Duration::from_secs(5)).await.expect("syn-ack");
+        phone.send_ip(&tcp(echo, |b| b.syn(), 1000, b"")).await; // as if that SYN-ACK was lost
+        let again = synack(&mut phone, Duration::from_secs(3)).await.expect("syn-ack for the repeated SYN");
+        assert_eq!(again, first);
+        phone.send_ip(&tcp(echo, |b| b.ack(again + 1), 1001, b"")).await;
+        phone.send_ip(&tcp(echo, |b| b.ack(again + 1).psh(), 1001, b"works")).await;
+        assert_eq!(phone.recv_tcp_payload().await, b"works");
     }
 
     // multi-threaded: ipstack blocks (block_in_place) when a TCP flow is dropped

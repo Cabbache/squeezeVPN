@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -14,15 +15,36 @@ import android.widget.Switch
 import android.widget.TextView
 
 /** Home: one tile per messaging service (WhatsApp, Signal) with its connection dot and how many
- *  chats have new messages, then Check, settings, data usage and Sync. Nothing goes over the network
+ *  chats have new messages, then Check, settings, data usage and Sync. The VPN switch is on top. Nothing goes over the network
  *  unless the user taps something (or explicitly set an auto-check interval in settings). */
 class MainActivity : Activity() {
     private val status by lazy { label() }
     private val serverDot by lazy { status("Server") }
-    private val vpnDot by lazy { status("VPN") }
+    /** The VPN on/off, right on the home screen (dot: green = on and the server answers). */
+    private val vpnSwitch by lazy {
+        Switch(this).apply {
+            textSize = 18f
+            setPadding(0, dp(6), 0, dp(6))
+            setOnCheckedChangeListener { _, on -> if (on != Vpn.isUp) { isEnabled = false; Vpn.toggle(this@MainActivity) { refresh() } } }
+        }
+    }
+    /** Shown while other apps still reach the internet past the VPN (Android's lockdown is off). */
+    private val lockRow by lazy {
+        status("Other apps still use the internet (tap)").apply {
+            dot(Col.BAD)
+            setOnClickListener {
+                toast("squeezeVPN ⚙ → turn on Always-on VPN and Block connections without VPN")
+                startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+            }
+        }
+    }
     private val tiles = LinkedHashMap<Svc, Pair<View, TextView>>()
     private lateinit var free: Switch
+    private var resumed = false
     private val handler = Handler(Looper.getMainLooper())
+    /** Right after switching on, the server hasn't answered yet: look again each second until it has
+     *  (reads the phone's own counters; nothing goes over the network). */
+    private val vpnWait = Runnable { refresh() }
     private val autoCheck = object : Runnable {
         override fun run() {
             check(quiet = true)
@@ -49,7 +71,9 @@ class MainActivity : Activity() {
             }
         }
         show(vbox(
-            row(serverDot, vpnDot),
+            vpnSwitch,
+            lockRow,
+            row(serverDot),
             status,
             tileRow,
             button("Check for new messages") { check(quiet = false) },
@@ -81,19 +105,36 @@ class MainActivity : Activity() {
             startActivity(Intent(this, SetupActivity::class.java))
             return
         }
+        resumed = true
         refresh()
         App.I.autoRefreshSecs.takeIf { it > 0 }?.let { handler.postDelayed(autoCheck, it * 1000L) }
     }
 
+    @Deprecated("framework Activity API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        Vpn.onConsent(this, requestCode, resultCode) { refresh() }
+        refresh() // consent refused: the switch goes back to off
+    }
+
     override fun onPause() {
         super.onPause()
+        resumed = false
         handler.removeCallbacks(autoCheck)
+        handler.removeCallbacks(vpnWait)
     }
 
     private fun refresh() {
         val a = App.I
         serverDot.dot(a.serverOk?.let { if (it) Col.OK else Col.BAD })
-        vpnDot.dot(Vpn.state(this).first)
+        val (vpnColor, vpnText) = Vpn.state(this)
+        vpnSwitch.isEnabled = true
+        vpnSwitch.isChecked = Vpn.isUp // the listener ignores this: it only acts when the state differs
+        vpnSwitch.text = vpnText
+        vpnSwitch.dot(vpnColor)
+        lockRow.visibility = if (Vpn.lockdown(this) == false) View.VISIBLE else View.GONE
+        handler.removeCallbacks(vpnWait)
+        if (Vpn.isUp && vpnColor != Col.OK && resumed) handler.postDelayed(vpnWait, 1000)
         status.text = "↑ ${fmtBytes(a.bytesUp)}  ↓ ${fmtBytes(a.bytesDown)}" + (if (a.status.isNotEmpty()) "  ·  ${a.status}" else "")
         for ((svc, t) in tiles) {
             val state = if (svc == Svc.SIGNAL) a.sigState else a.waState

@@ -254,6 +254,7 @@ fn with_site(host: &str, f: impl FnOnce(&mut Site)) -> String {
 }
 
 /// `bytes` of `kind` went to the phone from `host` (`saved`: what shrinking removed from them).
+#[cfg(test)]
 pub fn add(host: &str, kind: Kind, bytes: u64, saved: u64) {
     add_app(0, host, kind, bytes, saved)
 }

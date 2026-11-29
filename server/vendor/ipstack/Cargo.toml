@@ -1,0 +1,22 @@
+# ipstack 1.0.1 (https://github.com/narrowlink/ipstack, Apache-2.0), vendored with one change:
+# lost segments are resent on a timer (src/stream/tcp.rs), not only when the phone sends a packet,
+# and a segment still unacknowledged after the last try resets the connection instead of stalling it.
+[package]
+edition = "2024"
+name = "ipstack"
+version = "1.0.1"
+authors = ["Narrowlink <opensource@narrowlink.com>"]
+description = "Asynchronous lightweight userspace implementation of TCP/IP stack for Tun device"
+license = "Apache-2.0"
+repository = "https://github.com/narrowlink/ipstack"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+ahash = { version = "0.8", default-features = false, features = ["std"] }
+etherparse = { version = "0.20", default-features = false, features = ["std"] }
+log = { version = "0.4", default-features = false }
+rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
+thiserror = { version = "2.0", default-features = false }
+tokio = { version = "1.52", default-features = false, features = ["sync", "rt", "time", "io-util", "macros", "rt-multi-thread"] }

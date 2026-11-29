@@ -2,7 +2,6 @@ package app.svpn
 
 import android.app.Activity
 import android.content.Intent
-import android.net.VpnService
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
@@ -13,7 +12,7 @@ import android.widget.ScrollView
  *  change; the image and video settings go to the server with Save (enabled only when they differ). */
 class VpnActivity : Activity() {
     private val status by lazy { label() }
-    private val vpnBtn by lazy { button("") { toggle() } }
+    private val vpnBtn by lazy { button("") { Vpn.toggle(this) { refresh() } } }
     private val lockDot by lazy { status("Other apps blocked") }
     /** Whether HTTPS shrinking really works (see httpsState), from the server's STATUS. */
     private val httpsRow by lazy { status("HTTPS shrinking") }
@@ -27,7 +26,7 @@ class VpnActivity : Activity() {
         isChecked = Push.enabled(service)
         setOnCheckedChangeListener { _, on ->
             Push.setEnabled(this@VpnActivity, service, on)
-            if (on) askNotifications()
+            if (on) Vpn.askNotifications(this@VpnActivity)
             refresh()
         }
     }
@@ -224,19 +223,10 @@ class VpnActivity : Activity() {
         handler.removeCallbacks(tick)
     }
 
-    private fun toggle() {
-        if (Vpn.isUp) {
-            App.I.bg({ Vpn.down(this) }) { r -> r.onFailure { fail(it) }; refresh() }
-            return
-        }
-        val consent = VpnService.prepare(this)
-        if (consent != null) startActivityForResult(consent, 1) else connect()
-    }
-
     @Deprecated("framework Activity API")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1 && resultCode == RESULT_OK) connect()
+        Vpn.onConsent(this, requestCode, resultCode) { refresh() }
         val uri = data?.data
         if (requestCode == REQ_SAVE_CA && resultCode == RESULT_OK && uri != null) writeCa(uri) { refresh() }
     }
@@ -255,16 +245,6 @@ class VpnActivity : Activity() {
                 }
             }
             .show()
-    }
-
-    private fun connect() {
-        if (notifyBoxes.any { (s, _) -> Push.used(s) && Push.enabled(s) }) askNotifications()
-        App.I.bg({ Vpn.up(this) }) { r -> r.onFailure { fail(it) }; refresh() }
-    }
-
-    /** Android's notification permission, asked once (later: the red "Notifications allowed" row). */
-    private fun askNotifications() {
-        if (!Notify.allowed(this)) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2)
     }
 }
 

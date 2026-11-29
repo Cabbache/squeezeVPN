@@ -17,6 +17,7 @@ Currently only android is supported as a client. It's entirely vibe coded and it
 - Choose which apps may use the network
 - Per app: decrypt HTTPS to shrink it (🔓) or leave it untouched (🔒), so certificate-pinned apps keep working
 - Images re-encoded as WebP, with sliders for quality and size and a live example picture
+- Long-press an image → "Open image in new tab" to get it at full resolution
 - Video speed limit, so adaptive players pick a lower quality
 - Data usage per site and per kind of content, with what shrinking saved
 

@@ -1,7 +1,9 @@
 package app.svpn
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.VpnService
 import android.content.pm.PackageManager
 import android.util.Base64
 import com.wireguard.android.backend.GoBackend
@@ -99,6 +101,33 @@ object Vpn {
             .build()
         backend(ctx).setState(tunnel, Tunnel.State.UP, Config.Builder().setInterface(iface).addPeer(peer).build())
         AppUsage.tunnelStarted()
+    }
+
+    /** Android's VPN consent dialog; its answer arrives in the activity's onActivityResult → [onConsent]. */
+    const val REQ_CONSENT = 1
+
+    /** VPN on/off from any screen, asking Android's consent the first time. `done` runs on the UI thread. */
+    fun toggle(act: Activity, done: () -> Unit) {
+        if (isUp) {
+            App.I.bg({ down(act) }) { r -> r.onFailure { act.fail(it) }; done() }
+            return
+        }
+        val consent = VpnService.prepare(act)
+        if (consent != null) act.startActivityForResult(consent, REQ_CONSENT) else connect(act, done)
+    }
+
+    fun onConsent(act: Activity, requestCode: Int, resultCode: Int, done: () -> Unit) {
+        if (requestCode == REQ_CONSENT && resultCode == Activity.RESULT_OK) connect(act, done)
+    }
+
+    private fun connect(act: Activity, done: () -> Unit) {
+        if (listOf(T.SERVICE_WHATSAPP, T.SERVICE_SIGNAL).any { Push.used(it) && Push.enabled(it) }) askNotifications(act)
+        App.I.bg({ up(act) }) { r -> r.onFailure { act.fail(it) }; done() }
+    }
+
+    /** Android's notification permission, asked once (later: the red "Notifications allowed" row). */
+    fun askNotifications(act: Activity) {
+        if (!Notify.allowed(act)) act.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2)
     }
 
     fun down(ctx: Context) {
