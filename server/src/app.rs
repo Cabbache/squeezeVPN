@@ -209,7 +209,17 @@ impl App {
             }
             T_USAGE => {
                 let reset = get_u8(&mut b).unwrap_or(0) & 1 == 1;
-                let (codec, body) = pack(&crate::activity::usage(40), &build_dict(&[], &[]));
+                // one packet, also on networks that drop fragments: fewer sites until it fits
+                let dict = build_dict(&[], &[]);
+                let fits = |b: &[u8]| 1 + b.len() + PACKET_OVERHEAD + 2 <= MAX_PACKET;
+                let mut sizes = [(40, 15), (25, 10), (15, 6), (8, 3), (0, 0)].into_iter();
+                let (codec, body) = loop {
+                    let (sites, per_app) = sizes.next().expect("ends with (0, 0)");
+                    let (codec, body) = pack(&crate::activity::usage_with(sites, per_app), &dict);
+                    if fits(&body) || sites == 0 {
+                        break (codec, body);
+                    }
+                };
                 if reset {
                     crate::activity::reset();
                 }

@@ -286,6 +286,11 @@ const APP_SITES: usize = 15;
 /// then per app (by its uid's low 16 bits) its biggest sites: varint apps; per app: varint app,
 /// varint n, n × (str site, varint bytes). Older readers stop before that part.
 pub fn usage(limit: usize) -> Vec<u8> {
+    usage_with(limit, APP_SITES)
+}
+
+/// `usage` with at most `app_sites` sites per app.
+pub fn usage_with(limit: usize, app_sites: usize) -> Vec<u8> {
     use crate::wire::{put_bytes, put_uv};
     let mut b = TOTALS.encode();
     let s = SITES.lock().unwrap();
@@ -313,7 +318,7 @@ pub fn usage(limit: usize) -> Vec<u8> {
     put_uv(&mut b, per_app.len() as u64);
     for (app, mut list) in per_app {
         list.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-        list.truncate(APP_SITES);
+        list.truncate(app_sites);
         put_uv(&mut b, app as u64);
         put_uv(&mut b, list.len() as u64);
         for (name, bytes) in list {

@@ -295,6 +295,23 @@ async fn restricted_mode_end_to_end() {
 }
 
 #[tokio::test]
+async fn data_usage_fits_one_packet() {
+    let (_app, addr, key) = start().await;
+    let mut p = phone(addr, key).await;
+    let _l = crate::activity::TEST_LOCK.lock().await;
+    // many apps, each with many sites whose names compress badly
+    for app in 1..=12u16 {
+        for i in 0..20u64 {
+            let host = format!("{:016x}-{app}.com", (app as u64 * 1000 + i).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            crate::activity::add_app(app, &host, crate::activity::Kind::Video, 1000 + i, 0);
+        }
+    }
+    let r = p.req(&[hdr(T_USAGE, CODEC_RAW), 1]).await; // reset: leaves nothing behind
+    assert_eq!(r.len(), 1, "no reply: bigger than a packet?");
+    assert!(r[0].len() + PACKET_OVERHEAD + 2 <= MAX_PACKET, "{} B", r[0].len());
+}
+
+#[tokio::test]
 async fn sync_rotates_key_and_ships_dictionary() {
     let (app, addr, key) = start().await;
     let mut s = TcpStream::connect(addr).await.unwrap();
