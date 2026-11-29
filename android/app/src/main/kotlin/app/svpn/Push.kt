@@ -21,6 +21,7 @@ import java.net.Socket
  * would notify (not in a chat muted in WhatsApp or with the bell in our app). Runs in the app process,
  * which Android keeps alive for the VPN, so there is no extra background service or permanent notification. A ping about every 9 minutes keeps the carrier's NAT
  * entry alive; Android lets that alarm fire even in deep sleep.
+ * Messages missed while disconnected come right after connecting: one quiet notification per chat.
  */
 object Push {
     private const val TAG = "svpn"
@@ -28,6 +29,8 @@ object Push {
     private const val PONG_WAIT = 20_000L
     /** Estimated TCP/IP header bytes per frame, for the ↑↓ counters. */
     private const val TCP_OVERHEAD = 40
+    /** Pushes this soon after connecting are the server's replay of missed messages. */
+    private const val CATCH_UP_MS = 3_000L
 
     /** Is the push session connected? Drives the green/red dot in VPN & settings. */
     @Volatile var connected = false
@@ -41,6 +44,9 @@ object Push {
     private var net: Network? = null
     private var netCb: ConnectivityManager.NetworkCallback? = null
     private val wake = Object()
+    @Volatile private var connectedAt = 0L
+    /** Missed messages being collected, the latest per chat. */
+    private val missed = HashMap<Int, PushMsg>()
     private var kicked = false
 
     private fun pref(service: Int) = if (service == T.SERVICE_SIGNAL) "notify_signal" else "notify_whatsapp"
@@ -136,6 +142,7 @@ object Push {
             val since = maxOf(App.I.since, App.I.prefs.getLong("push_seq", 0))
             asked = services()
             send(o, Buf().u8(T.hdr(T.PUSH_HELLO, 0)).u8(asked).uv(since).toBytes())
+            connectedAt = SystemClock.elapsedRealtime()
             connected = true
             Log.i(TAG, "push: connected to ${p.host}:${p.port}")
             while (true) {
@@ -158,6 +165,8 @@ object Push {
         val prefs = App.I.prefs
         if (m.seq <= prefs.getLong("push_seq", 0)) return // already shown
         prefs.edit().putLong("push_seq", m.seq).apply()
+        val left = connectedAt + CATCH_UP_MS - SystemClock.elapsedRealtime()
+        if (left > 0) return collectMissed(ctx, m, left)
         val wl = ctx.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "svpn:push")
         wl.acquire(10_000)
         Log.i(TAG, "push: message in chat ${m.chat}")
@@ -165,6 +174,20 @@ object Push {
         App.I.bg({ App.I.check() }) {
             val unread = App.I.store.chats.getOrNull(m.chat)?.unread ?: 0
             Notify.post(ctx, m, unread)
+            if (wl.isHeld) wl.release()
+        }
+    }
+
+    /** One check after the replay, then one quiet notification per chat. */
+    private fun collectMissed(ctx: Context, m: PushMsg, wait: Long) {
+        val first = synchronized(missed) { missed.isEmpty().also { missed[m.chat] = m } }
+        if (!first) return
+        val wl = ctx.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "svpn:missed")
+        wl.acquire(wait + 10_000)
+        App.I.bg({ Thread.sleep(wait); App.I.check() }) {
+            val msgs = synchronized(missed) { missed.values.toList().also { missed.clear() } }
+            Log.i(TAG, "push: ${msgs.size} chat(s) with missed messages")
+            msgs.forEach { Notify.post(ctx, it, App.I.store.chats.getOrNull(it.chat)?.unread ?: 0, quiet = true) }
             if (wl.isHeld) wl.release()
         }
     }

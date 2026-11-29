@@ -74,7 +74,6 @@ class App : Application() {
         Vpn.watchApps(this)
         // When no activity is visible, close the socket: no background traffic at all.
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            var started = 0
             override fun onActivityStarted(a: android.app.Activity) { started++ }
             override fun onActivityStopped(a: android.app.Activity) { if (--started == 0) closeSocket() }
             override fun onActivityCreated(a: android.app.Activity, b: android.os.Bundle?) {}
@@ -84,6 +83,10 @@ class App : Application() {
             override fun onActivityDestroyed(a: android.app.Activity) {}
         })
     }
+
+    /** Activities of ours on screen. */
+    @Volatile private var started = 0
+    val onScreen get() = started > 0
 
     val provisioned get() = prefs.contains("key")
     fun prov(): Provision = Provision.parse(prefs.getString("prov", "")!!)

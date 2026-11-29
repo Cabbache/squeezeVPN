@@ -11,18 +11,22 @@ import android.content.pm.PackageManager
 
 /** Message notifications: one per chat, tap opens the chat. Sound/vibration follow Android's channel settings. */
 object Notify {
-    /** The chat on screen (no notification for it), -1 = none. */
-    @Volatile var visibleChat = -1
-
     private fun nm(ctx: Context) = ctx.getSystemService(NotificationManager::class.java)
 
     fun allowed(ctx: Context) = ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    fun post(ctx: Context, m: PushMsg, unread: Int) {
-        if (m.chat == visibleChat || !allowed(ctx)) return
+    /** Nothing while the app is on screen: it shows new messages itself. `quiet`: no sound or vibration. */
+    fun post(ctx: Context, m: PushMsg, unread: Int, quiet: Boolean = false) {
+        if (App.I.onScreen || !allowed(ctx)) return
         // one channel per service, so Android's sound/vibration settings can differ
-        val (channel, channelName) = if (m.service == T.SERVICE_SIGNAL) "signal" to "Signal messages" else "whatsapp" to "WhatsApp messages"
-        nm(ctx).createNotificationChannel(NotificationChannel(channel, channelName, NotificationManager.IMPORTANCE_HIGH))
+        // and a silent one for messages missed while disconnected
+        val (channel, channelName) = when {
+            quiet -> "missed" to "Missed messages"
+            m.service == T.SERVICE_SIGNAL -> "signal" to "Signal messages"
+            else -> "whatsapp" to "WhatsApp messages"
+        }
+        val importance = if (quiet) NotificationManager.IMPORTANCE_LOW else NotificationManager.IMPORTANCE_HIGH
+        nm(ctx).createNotificationChannel(NotificationChannel(channel, channelName, importance))
         val body = m.preview.ifEmpty { "[${T.KIND_NAMES.getOrElse(m.kind) { "media" }}]" }
         val open = Intent(ctx, ChatActivity::class.java).putExtra("chat", m.chat).putExtra("fetch", true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val n = Notification.Builder(ctx, channel)

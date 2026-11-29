@@ -211,7 +211,6 @@ class ChatActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        Notify.visibleChat = chat.idx
         Notify.cancel(this, chat.idx)
         App.I.onDownloads = { adapter.notifyDataSetChanged() }
         adapter.notifyDataSetChanged() // a download may have moved on or finished while away
@@ -219,7 +218,6 @@ class ChatActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        Notify.visibleChat = -1
         App.I.onDownloads = null
     }
 
