@@ -15,7 +15,8 @@ import android.widget.TextView
  *  shrunk, video limited) or leaves it untouched (closed lock: the app sees the real certificate, so
  *  it always works).
  *  Search box and buttons stay at the top; the list scrolls below them, so search results are never
- *  hidden behind the keyboard. */
+ *  hidden behind the keyboard.
+ *  Changes are a draft until Apply; leaving the screen discards them. */
 class AppsActivity : Activity() {
     private lateinit var apps: List<Vpn.AppInfo>
     private lateinit var rows: List<CheckedTextView>
@@ -24,6 +25,8 @@ class AppsActivity : Activity() {
     private var allowed: Set<String> = emptySet()
     private var decrypt: Set<String> = emptySet()
     private var browsers: Set<String> = emptySet()
+    private lateinit var applyBtn: android.widget.Button
+    private var applying = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,6 +54,14 @@ class AppsActivity : Activity() {
                 addView(locks[i], LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(12) })
             }
         }
+        // Android cuts the allowed apps' open connections on every change, so changes wait for Apply
+        applyBtn = button("Apply") {
+            Vpn.setAllowed(allowed)
+            Vpn.setDecrypting(decrypt)
+            applying = true
+            render()
+            App.I.bg({ Vpn.apply(this) }) { r -> r.onFailure { fail(it) }; applying = false; render() }
+        }
         render()
         val search = EditText(this).apply {
             hint = "Search apps"
@@ -66,6 +77,7 @@ class AppsActivity : Activity() {
             search,
             hbox(button("Enable all") { setAll(true) }, button("Disable all") { setAll(false) }),
             ScrollView(this).apply { addView(vbox(*lines.toTypedArray())); layoutParams = weight() },
+            applyBtn,
         ))
         // icons load in the background so the screen opens immediately
         Thread {
@@ -91,17 +103,21 @@ class AppsActivity : Activity() {
         // a newly enabled app starts decrypted if it is a browser, untouched otherwise
         val added = s - allowed
         allowed = s
-        Vpn.setAllowed(s)
         if (added.isNotEmpty()) setDecrypt(decrypt - added + (added intersect browsers)) else render()
     }
 
     private fun setDecrypt(s: Set<String>) {
         decrypt = s
-        Vpn.setDecrypting(s)
         render()
     }
 
-    private fun render() = apps.forEachIndexed { i, app ->
+    private fun render() {
+        applyBtn.isEnabled = (allowed != Vpn.allowed() || decrypt != Vpn.decrypting(this)) && !applying
+        applyBtn.text = if (applying) "Applying…" else "Apply"
+        apps.forEachIndexed { i, app -> line(i, app) }
+    }
+
+    private fun line(i: Int, app: Vpn.AppInfo) {
         rows[i].isChecked = app.pkg in allowed
         locks[i].visibility = if (app.pkg in allowed) View.VISIBLE else View.INVISIBLE
         val open = app.pkg in decrypt

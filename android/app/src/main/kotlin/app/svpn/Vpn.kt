@@ -82,9 +82,31 @@ object Vpn {
     private fun b64(b: ByteArray) = Base64.encodeToString(b, Base64.NO_WRAP)
 
     /** Call off the UI thread, after VpnService.prepare() was granted. */
+    @Synchronized
     fun up(ctx: Context) {
         val apps = allowed()
         require(apps.isNotEmpty()) { "select at least one app to route through the VPN" }
+        backend(ctx).setState(tunnel, Tunnel.State.UP, config(apps))
+        started = apps
+        AppUsage.tunnelStarted()
+    }
+
+    /** Applies a changed app list to the running VPN, keeping it running. */
+    @Synchronized
+    fun apply(ctx: Context) {
+        val apps = allowed()
+        if (!isUp || apps == started) return
+        if (apps.isEmpty()) {
+            down(ctx) // an empty list would mean every app in Android
+            error("No app selected, VPN turned off")
+        }
+        runCatching { AppUsage.take(ctx) } // the new interface counts from 0
+        backend(ctx).replace(tunnel, config(apps))
+        started = apps
+        AppUsage.tunnelStarted()
+    }
+
+    private fun config(apps: Set<String>): Config {
         val p = App.I.prov()
         val host = if (p.host.contains(':')) "[${p.host}]" else p.host
         val iface = Interface.Builder()
@@ -99,9 +121,12 @@ object Vpn {
             .parseEndpoint("$host:${p.wgPort}")
             .parseAllowedIPs("0.0.0.0/0, ::/0")
             .build()
-        backend(ctx).setState(tunnel, Tunnel.State.UP, Config.Builder().setInterface(iface).addPeer(peer).build())
-        AppUsage.tunnelStarted()
+        return Config.Builder().setInterface(iface).addPeer(peer).build()
     }
+
+    /** The app list the running VPN was started with. */
+    var started: Set<String>? = null
+        private set
 
     /** Android's VPN consent dialog; its answer arrives in the activity's onActivityResult → [onConsent]. */
     const val REQ_CONSENT = 1
@@ -130,10 +155,12 @@ object Vpn {
         if (!Notify.allowed(act)) act.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2)
     }
 
+    @Synchronized
     fun down(ctx: Context) {
         runCatching { AppUsage.take(ctx) } // keep what this tunnel counted per app
         backend(ctx).setState(tunnel, Tunnel.State.DOWN, null)
     }
+
 
     /** Bytes per app through the running tunnel ("uid:rx:tx;…"), or null when down. */
     fun appUsage(ctx: Context): String? = if (!isUp) null else backend(ctx).appUsage
