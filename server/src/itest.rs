@@ -159,7 +159,7 @@ async fn restricted_mode_end_to_end() {
     let _states = get_u8(&mut b).unwrap();
     assert_eq!(get_uv(&mut b).unwrap(), 2);
     let entry = |b: &mut &[u8]| (get_uv(b).unwrap(), get_uv(b).unwrap(), get_str(b).unwrap(), get_u8(b).unwrap());
-    assert_eq!(entry(&mut b), (0, 300, "Alex".into(), SERVICE_WHATSAPP));
+    assert_eq!(entry(&mut b), (0, 200, "Alex".into(), SERVICE_WHATSAPP), "your own 100 are not new");
     assert_eq!(entry(&mut b), (1, 1, "Family".into(), SERVICE_WHATSAPP));
 
     // FETCH with a lost packet: the phone recovers by re-fetching from its cursor

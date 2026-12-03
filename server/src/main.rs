@@ -207,7 +207,7 @@ fn wirebench(data: &std::path::Path) -> Result<()> {
     let (mut n, mut raw, mut plain, mut hist, mut full) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for c in &st.chats {
         for k in split(c)..c.index.len() {
-            if !c.index[k].2 {
+            if c.index[k].2.is_none() {
                 continue;
             }
             let (s, e) = (c.index[k].1, c.index.get(k + 1).map_or(c.stream.len(), |e| e.1));

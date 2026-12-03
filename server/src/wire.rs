@@ -201,6 +201,14 @@ impl Record {
             Record::Sender { seq, .. } | Record::Msg { seq, .. } => *seq,
         }
     }
+
+    /// The sender of a message (0 = you); None for other records.
+    pub fn msg_sender(&self) -> Option<u64> {
+        match self {
+            Record::Msg { sender, .. } => Some(*sender),
+            _ => None,
+        }
+    }
 }
 
 /// Encoding context: the last seq and the last message timestamp in the chat.
@@ -260,14 +268,14 @@ impl ChatPos {
     }
 
     /// Replays an entire canonical chat stream, returning the position after it.
-    pub fn scan(stream: &[u8]) -> Result<(ChatPos, Vec<(u64, usize, bool)>)> {
+    pub fn scan(stream: &[u8]) -> Result<(ChatPos, Vec<(u64, usize, Option<u64>)>)> {
         let mut pos = ChatPos::default();
         let mut b = stream;
         let mut index = Vec::new();
         while !b.is_empty() {
             let off = stream.len() - b.len();
             let r = pos.decode(&mut b)?;
-            index.push((r.seq(), off, matches!(r, Record::Msg { .. })));
+            index.push((r.seq(), off, r.msg_sender()));
         }
         Ok((pos, index))
     }

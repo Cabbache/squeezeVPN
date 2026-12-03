@@ -18,8 +18,8 @@ pub struct Chat {
     pub jid: String,
     pub name: String,
     pub stream: Vec<u8>,
-    /// (seq, byte offset, is_msg) for every record.
-    pub index: Vec<(u64, usize, bool)>,
+    /// (seq, byte offset, message sender: 0 = you, None = not a message) for every record.
+    pub index: Vec<(u64, usize, Option<u64>)>,
     pub pos: ChatPos,
     /// Sender JIDs; position i is per-chat sender index i + 1.
     pub senders: Vec<String>,
@@ -50,8 +50,9 @@ impl Chat {
         self.index.partition_point(|e| e.0 <= seq)
     }
 
+    /// Messages from others after `seq`: your own are never new.
     pub fn new_msgs_since(&self, seq: u64) -> usize {
-        self.index[self.first_after(seq)..].iter().filter(|e| e.2).count()
+        self.index[self.first_after(seq)..].iter().filter(|e| e.2.is_some_and(|s| s != 0)).count()
     }
 }
 
@@ -141,7 +142,7 @@ impl Store {
             .open(self.dir.join(format!("chats/{chat}.bin")))?
             .write_all(&bytes)?;
         c.stream.extend_from_slice(&bytes);
-        c.index.push((r.seq(), off, matches!(r, Record::Msg { .. })));
+        c.index.push((r.seq(), off, r.msg_sender()));
         self.head = r.seq();
         Ok(())
     }
@@ -253,8 +254,9 @@ pub mod tests {
         assert_eq!(s.head, 5);
         assert_eq!(s.chats.len(), 2);
         assert_eq!(s.chats[0].senders, vec!["alex@s.whatsapp.net"]);
-        assert_eq!(s.summary(0), vec![(0, 2), (1, 1)]);
-        assert_eq!(s.summary(4), vec![(0, 1)]);
+        assert_eq!(s.summary(0), vec![(0, 1), (1, 1)]);
+        assert_eq!(s.summary(3), vec![(1, 1)]);
+        assert_eq!(s.summary(4), vec![], "your own message is not new");
         assert_eq!(s.chats[0].offset_after(2), Some(s.chats[0].index[2].1));
         assert_eq!(s.chats[0].offset_after(3), None);
         assert_eq!(s.dict(1), Some(&b"dict"[..]));
