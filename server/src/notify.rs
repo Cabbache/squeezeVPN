@@ -59,6 +59,52 @@ pub fn message_arrived(app: &App, m: &Arrived, mentioned_me: bool, replied_to_me
     app.hub.publish(Push { service: m.service, seq: m.seq, frame });
 }
 
+/// A call someone made (WhatsApp or Signal). Calls can't be answered here; they become a line in the chat.
+pub struct Call<'a> {
+    pub service: u8,
+    /// The call's id, so one call is recorded once.
+    pub id: String,
+    pub jid: &'a str,
+    pub chat_name: &'a str,
+    /// The caller as stored per chat (id, name).
+    pub sender: &'a str,
+    pub sender_name: &'a str,
+    pub is_group: bool,
+    pub ts: i64,
+    /// e.g. "📞 Voice call"
+    pub text: &'a str,
+}
+
+/// Stores a call as a message from the caller and notifies the phone like one (muted chats stay silent).
+pub fn call_arrived(app: &App, c: &Call) {
+    static SEEN: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    {
+        let mut seen = SEEN.lock().unwrap();
+        if seen.contains(&c.id) {
+            return;
+        }
+        if seen.len() >= 64 {
+            seen.pop_front();
+        }
+        seen.push_back(c.id.clone());
+    }
+    let res = (|| -> Result<(usize, u64)> {
+        let mut st = app.store.lock().unwrap();
+        let chat = st.chat_for(c.jid, c.chat_name)?;
+        let s = st.sender_for(chat, c.sender, c.sender_name)?;
+        st.append_msg(chat, s, c.ts, KIND_TEXT, c.text, 0)?;
+        Ok((chat, st.head))
+    })();
+    let (chat, seq) = match res {
+        Ok(r) => r,
+        Err(e) => return log::error!("storing a call: {e:#}"),
+    };
+    log::info!("call in chat {chat}");
+    let sender = if c.is_group { c.sender_name } else { "" };
+    let m = Arrived { service: c.service, jid: c.jid, chat, seq, chat_name: c.chat_name, sender, kind: KIND_TEXT, text: c.text };
+    message_arrived(app, &m, false, false);
+}
+
 /// Muted chats by chat id: from WhatsApp's own settings (synced to linked devices, `data/mutes.bin`)
 /// and from the bell in our app (any service, `data/app_mutes.bin`).
 #[derive(Default)]
@@ -123,6 +169,13 @@ impl Mutes {
             _ => self.app.insert(jid.to_owned(), IGNORED),
         };
         save_map(&self.app, &data.join("app_mutes.bin"));
+    }
+
+    /// The bells set in our app, sorted by chat id: (id, 1 = muted, 2 = ignored).
+    pub fn app_levels(&self) -> Vec<(String, u8)> {
+        let mut v: Vec<_> = self.app.iter().map(|(j, &u)| (j.clone(), if u == IGNORED { 2 } else { 1 })).collect();
+        v.sort();
+        v
     }
 
     /// Chats ignored in our app.

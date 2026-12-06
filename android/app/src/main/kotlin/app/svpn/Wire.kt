@@ -20,11 +20,14 @@ object T {
     const val MEDIA = 4
     const val PROXY_CFG = 5
     const val CA = 6
+    const val MUTES = 7 // the bells by chat id (settings file)
     const val USAGE = 8
     const val PUSH_HELLO = 9
     const val PING = 10
     const val MUTE = 11
     const val STATUS = 12
+    const val MUTES_REPLY = 13
+    const val MUTE_ID = 14
     const val STATUS_REPLY = 15 // types are 5 bits (0–31) and 16–31 are taken
     const val SUMMARY = 16
     const val RECORDS = 17

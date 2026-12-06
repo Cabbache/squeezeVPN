@@ -33,13 +33,8 @@ class ServiceActivity : Activity() {
         super.onCreate(savedInstanceState)
         svc = Svc.of(intent.getIntExtra("service", T.SERVICE_WHATSAPP))
         title = svc.title
-        val check = Button(this).apply {
-            text = "Check"
-            isAllCaps = false
-            setTextColor(0xFFFFFFFF.toInt())
-            background = null
-            setOnClickListener { check(this) }
-        }
+        lateinit var check: View
+        check = iconButton(R.drawable.ic_refresh, "Check for new messages", tint = 0xFFFFFFFF.toInt()) { check(check) }
         val search = EditText(this).apply {
             hint = "Search"
             isSingleLine = true
@@ -77,14 +72,14 @@ class ServiceActivity : Activity() {
     private fun refresh() {
         rows = chatRows(App.I.store.chats, svc.id, query) { App.I.ignored(it) }
         adapter.notifyDataSetChanged()
-        empty.text = if (query.isNotBlank()) "No chat matches \"${query.trim()}\"" else "No ${svc.title} chats yet — tap Check"
+        empty.text = if (query.isNotBlank()) "No chat matches \"${query.trim()}\"" else "No ${svc.title} chats yet — tap ⟳"
         empty.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
     }
 
-    private fun check(btn: Button) {
-        btn.isEnabled = false
+    private fun check(btn: View) {
+        btn.enable(false)
         App.I.bg({ App.I.check() }) { r ->
-            btn.isEnabled = true
+            btn.enable(true)
             r.onSuccess { n -> if (n == 0) toast("nothing new") }.onFailure { fail(it) }
             refresh()
         }

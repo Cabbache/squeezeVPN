@@ -26,8 +26,8 @@ class UsageActivity : Activity() {
         override fun getView(i: Int, convert: android.view.View?, parent: android.view.ViewGroup?) = appRow(apps[i])
     }
     private lateinit var list: ListView
-    private lateinit var appsTab: android.widget.Button
-    private lateinit var sitesTab: android.widget.Button
+    private lateinit var appsTab: android.view.View
+    private lateinit var sitesTab: android.view.View
     private var showApps = true
     private var serverUsage: App.Usage? = null
     /** Apps (uids) whose sites are shown under them. */
@@ -40,17 +40,16 @@ class UsageActivity : Activity() {
             layoutParams = weight()
             setOnItemClickListener { _, _, i, _ -> if (showApps) toggle(apps[i].first) }
         }
-        appsTab = button("Apps") { showApps = true; render() }
-        sitesTab = button("Sites") { showApps = false; render() }
+        appsTab = iconButton(R.drawable.ic_apps, "Per app") { showApps = true; render() }
+        sitesTab = iconButton(R.drawable.ic_globe, "Per site") { showApps = false; render() }
         show(vbox(
             head,
-            hbox(button("Refresh") { load(reset = false) }, button("Reset") {
+            hbox(appsTab, sitesTab, iconButton(R.drawable.ic_refresh, "Refresh") { load(reset = false) }, iconButton(R.drawable.ic_reset, "Reset") {
                 AlertDialog.Builder(this).setMessage("Start a new measurement from zero?")
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton("Reset") { _, _ -> load(reset = true) }
                     .show()
             }),
-            hbox(appsTab, sitesTab),
             list,
         ))
         load(reset = false)
@@ -80,8 +79,9 @@ class UsageActivity : Activity() {
         val u = serverUsage
         val since = if (u != null && u.since > 0) SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.ROOT).format(Date(u.since * 1000)) else "—"
         head.text = "Received ${fmtBytes(rx)} · Sent ${fmtBytes(tx)}" + (u?.let { " · Saved ${fmtBytes(it.saved)}" } ?: "") + "\nsince $since"
-        appsTab.isEnabled = !showApps
-        sitesTab.isEnabled = showApps
+        // the tab shown is in full colour, the other faded
+        appsTab.alpha = if (showApps) 1f else 0.35f
+        sitesTab.alpha = if (showApps) 0.35f else 1f
         val want: android.widget.ListAdapter = if (showApps) appsAdapter else sites
         if (list.adapter !== want) list.adapter = want
         appsAdapter.notifyDataSetChanged()

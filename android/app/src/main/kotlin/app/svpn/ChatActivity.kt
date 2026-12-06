@@ -16,7 +16,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
-import android.widget.Switch
 import android.widget.TextView
 import androidx.core.content.FileProvider
 import java.io.File
@@ -152,27 +151,21 @@ class ChatActivity : Activity() {
     }
 
     /** Ignore (spam groups): no notifications, and Check leaves the chat out. */
-    private fun ignoreSwitch(): Switch {
-        val s = Switch(this)
-        s.text = "Ignore"
-        s.setTextColor(0xFFFFFFFF.toInt())
-        s.isChecked = App.I.ignored(chat)
-        lateinit var onChange: (Boolean) -> Unit
-        onChange = { on ->
-            s.isEnabled = false
+    private fun ignoreSwitch(): View {
+        lateinit var b: View
+        val paint = { b.alpha = if (App.I.ignored(chat)) 1f else 0.4f }
+        b = iconButton(R.drawable.ic_block, "Ignore this chat", tint = 0xFFFFFFFF.toInt()) {
+            val on = !App.I.ignored(chat)
+            b.isEnabled = false
             App.I.bg({ App.I.mute(chat, if (on) 2 else 0) }) { r ->
-                s.isEnabled = true
-                r.onFailure {
-                    toast("not changed: ${it.message}")
-                    s.setOnCheckedChangeListener(null)
-                    s.isChecked = !on
-                    s.setOnCheckedChangeListener { _, v -> onChange(v) }
-                }
+                b.isEnabled = true
+                r.onFailure { toast("not changed: ${it.message}") }
+                paint()
                 bell.text = bellText()
             }
         }
-        s.setOnCheckedChangeListener { _, v -> onChange(v) }
-        return s
+        paint()
+        return b
     }
 
     /** The message box and a round send button. While sending, a spinner replaces the button until the
@@ -223,10 +216,12 @@ class ChatActivity : Activity() {
 
     private fun refresh(more: Boolean = false) {
         fetchBtn.text = when {
-            more -> "↑ Load more"
-            chat.unread > 0 -> "↓ ${chat.unread} new message${if (chat.unread == 1) "" else "s"}"
-            else -> "↓ Fetch new messages"
+            more -> "↑"
+            chat.unread > 0 -> "↓ ${chat.unread}"
+            else -> "↓"
         }
+        fetchBtn.tooltipText = if (more) "Load more" else "Fetch new messages"
+        fetchBtn.contentDescription = fetchBtn.tooltipText
         msgs = chat.msgs.toList()
         adapter.notifyDataSetChanged()
     }

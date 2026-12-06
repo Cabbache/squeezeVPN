@@ -287,6 +287,13 @@ class App : Application() {
                             if (chat >= known) store.setName(chat, rd.str(), rd.u8())
                             store.chats.getOrNull(chat)?.let { c -> c.unread += count; saveUnread(c) }
                         }
+                        // then the bells as the server keeps them (an older server sends none)
+                        if (!rd.eof()) {
+                            val bells = (0 until rd.uv()).associate { rd.uv().toInt() to rd.u8() }
+                            val e = prefs.edit()
+                            store.chats.forEach { e.putInt("chat_mode_${it.idx}", bells[it.idx] ?: 0).remove("muted_${it.idx}") }
+                            e.apply()
+                        }
                         since = head
                         news = n
                         true
@@ -469,6 +476,47 @@ class App : Application() {
                 return
             }
         }
+        throw noAnswer()
+    }
+
+    /** A bell as the server keeps it, by chat id: `chat` is the chat here, or null if it has none yet. */
+    data class Bell(val id: String, val level: Int, val chat: Int?)
+
+    /** MUTES: all the bells, a packet's worth at a time. */
+    fun bells(): List<Bell> {
+        val out = ArrayList<Bell>()
+        while (true) {
+            var total = -1L
+            var err: String? = null
+            val q = Buf().u8(T.hdr(T.MUTES, 0)).uv(out.size.toLong()).toBytes()
+            var answered = false
+            repeat(3) {
+                if (!answered && request(q) { r ->
+                        when (type(r)) {
+                            T.MUTES_REPLY -> {
+                                val rd = Rd(r, 1)
+                                total = rd.uv()
+                                if (rd.uv() != out.size.toLong()) return@request false
+                                while (!rd.eof()) out += Bell(rd.str(), rd.u8(), rd.uv().toInt().takeIf { it > 0 }?.minus(1))
+                                true
+                            }
+                            T.ERR -> { err = "the server is too old for this"; true }
+                            else -> false
+                        }
+                    }) answered = true
+            }
+            err?.let { throw WireException(it) }
+            if (!answered) throw noAnswer()
+            if (out.size >= total) return out
+        }
+    }
+
+    /** MUTE_ID: a bell by chat id (the chat may not exist on this server yet). */
+    fun muteId(id: String, level: Int) {
+        val cid = prefs.getLong("client_id", 0) + 1
+        prefs.edit().putLong("client_id", cid).commit()
+        val q = Buf().u8(T.hdr(T.MUTE_ID, 0)).uv(cid).str(id).u8(level).toBytes()
+        repeat(3) { if (request(q) { r -> type(r) == T.ACK && Rd(r, 1).uv() == cid }) return }
         throw noAnswer()
     }
 

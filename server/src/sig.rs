@@ -18,7 +18,8 @@ use presage::libsignal_service::content::{Content, ContentBody, DataMessage, Gro
 use presage::libsignal_service::prelude::{ProfileKey, ProtobufMessage, Uuid};
 use presage::libsignal_service::proto::body_range::AssociatedValue;
 use presage::libsignal_service::proto::sync_message::{Content as SyncContent, Sent};
-use presage::libsignal_service::proto::{AttachmentPointer, SyncMessage};
+use presage::libsignal_service::proto::call_message::{self, Offer};
+use presage::libsignal_service::proto::{AttachmentPointer, CallMessage, SyncMessage};
 use presage::libsignal_service::protocol::ServiceId;
 use presage::manager::Registered;
 use presage::model::identity::OnNewIdentity;
@@ -308,7 +309,30 @@ async fn contact_name(m: &mut M, sid: &ServiceId, profile_key: Option<&[u8]>) ->
     }
 }
 
+/// Someone called (one-to-one; Signal group calls aren't announced this way): a line in their chat.
+async fn on_call(app: &App, m: &mut M, c: &Content, offer: &Offer) {
+    let sender = c.metadata.sender;
+    let jid = chat_id(&Thread::Contact(sender));
+    let name = contact_name(m, &sender, None).await;
+    let video = offer.r#type == Some(call_message::offer::Type::OfferVideoCall as i32);
+    let call = crate::notify::Call {
+        service: SERVICE_SIGNAL,
+        id: format!("{jid}/{}", offer.id.unwrap_or_default()),
+        jid: &jid,
+        chat_name: &name,
+        sender: &format!("{CONTACT}{}", sender.service_id_string()),
+        sender_name: &name,
+        is_group: false,
+        ts: c.metadata.server_timestamp.timestamp(),
+        text: if video { "📹 Video call" } else { "📞 Voice call" },
+    };
+    crate::notify::call_arrived(app, &call);
+}
+
 async fn on_content(app: &App, m: &mut M, me: Uuid, c: &Content) {
+    if let ContentBody::CallMessage(CallMessage { offer: Some(offer), .. }) = &c.body {
+        return on_call(app, m, c, offer).await;
+    }
     let (dm, from_me) = match &c.body {
         ContentBody::DataMessage(dm) => (dm, false),
         ContentBody::SynchronizeMessage(SyncMessage { content: Some(SyncContent::Sent(Sent { message: Some(dm), .. })), .. }) => (dm, true),

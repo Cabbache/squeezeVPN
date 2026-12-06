@@ -448,6 +448,83 @@ async fn push_session_notifies_like_whatsapp() {
     assert!(next(&mut s, 2000).await.is_none(), "session closed after a key change");
 }
 
+/// A call becomes one line from the caller in their chat, counted as new; the same call twice is stored once.
+#[tokio::test]
+async fn calls_become_a_line_in_the_chat() {
+    let (app, _addr, _key) = start().await;
+    let since = app.store.lock().unwrap().head;
+    let call = |id: &str| crate::notify::Call {
+        service: SERVICE_SIGNAL, id: id.into(), jid: "sig:caller", chat_name: "Kim", sender: "sig:caller", sender_name: "Kim",
+        is_group: false, ts: 1_760_300_000, text: "📹 Video call",
+    };
+    crate::notify::call_arrived(&app, &call("sig:caller/1"));
+    crate::notify::call_arrived(&app, &call("sig:caller/1")); // delivered again
+    let st = app.store.lock().unwrap();
+    let c = st.chats.iter().position(|c| c.jid == "sig:caller").expect("chat created for the caller");
+    assert_eq!(st.chats[c].name, "Kim");
+    assert_eq!(st.summary(since), vec![(c, 1)], "one new message, from the caller");
+}
+
+/// Settings file support: a bell set by chat id before the chat exists shows up in CHECK once it does,
+/// and the list of bells comes back complete over several packets.
+#[tokio::test]
+async fn bells_by_chat_id() {
+    let (app, addr, key) = start().await;
+    let mut p = phone(addr, key).await;
+    let mut q = vec![hdr(T_MUTE_ID, CODEC_RAW)];
+    put_uv(&mut q, 1);
+    put_bytes(&mut q, b"new-friend@lid");
+    q.push(2);
+    let r = p.req(&q).await;
+    assert_eq!(split_hdr(r[0][0]).0, T_ACK);
+    let chat = app.store.lock().unwrap().chat_for("new-friend@lid", "Friend").unwrap();
+    // CHECK: after the chats with news, the bells (idx, level)
+    let mut q = vec![hdr(T_CHECK, CODEC_RAW)];
+    put_uv(&mut q, 0);
+    put_uv(&mut q, 0);
+    put_uv(&mut q, 0);
+    let r = p.req(&q).await;
+    let (_, codec) = split_hdr(r[0][0]);
+    let body = unpack(codec, &r[0][1..], &build_dict(b"", b""), 1 << 16).unwrap();
+    let mut b = &body[..];
+    get_uv(&mut b).unwrap();
+    get_u8(&mut b).unwrap();
+    for _ in 0..get_uv(&mut b).unwrap() {
+        get_uv(&mut b).unwrap();
+        get_uv(&mut b).unwrap();
+        get_str(&mut b).unwrap();
+        get_u8(&mut b).unwrap();
+    }
+    assert_eq!(get_uv(&mut b).unwrap(), 1);
+    assert_eq!((get_uv(&mut b).unwrap() as usize, get_u8(&mut b).unwrap()), (chat, 2));
+    assert!(b.is_empty());
+    // many bells: T_MUTES pages through them
+    for i in 0..80 {
+        app.mutes.lock().unwrap().set_app(&format!("{i:0>30}@g.us"), 1, &app.data);
+    }
+    let (mut got, mut from, mut packets) = (Vec::new(), 0u64, 0);
+    loop {
+        let mut q = vec![hdr(T_MUTES, CODEC_RAW)];
+        put_uv(&mut q, from);
+        let r = p.req(&q).await;
+        packets += 1;
+        assert!(r[0].len() + PACKET_OVERHEAD + 2 <= MAX_PACKET);
+        let mut b = &r[0][1..];
+        let total = get_uv(&mut b).unwrap();
+        assert_eq!(get_uv(&mut b).unwrap(), from);
+        while !b.is_empty() {
+            got.push((get_str(&mut b).unwrap(), get_u8(&mut b).unwrap(), get_uv(&mut b).unwrap()));
+        }
+        from = got.len() as u64;
+        if from >= total {
+            break;
+        }
+    }
+    assert_eq!(got.len(), 81);
+    assert!(packets > 1, "80 bells don't fit one packet");
+    assert!(got.contains(&("new-friend@lid".into(), 2, chat as u64 + 1)));
+}
+
 /// Signal next to WhatsApp: its chats are marked as Signal, SEND and MEDIA reach the Signal client,
 /// both states travel in one byte, and the bell (T_MUTE) silences a chat except for mentions.
 #[tokio::test]

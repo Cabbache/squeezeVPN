@@ -23,9 +23,19 @@ fun Activity.vbox(vararg views: View) = LinearLayout(this).apply {
     views.forEach { addView(it) }
 }
 
+/** Every screen but the main one (and first-time setup, which has nothing to go back to) gets a back arrow. */
+private fun Activity.hasBack() = this !is MainActivity && (this !is SetupActivity || App.I.provisioned)
+
+/** The back arrow at the top left. */
+fun Activity.backButton(tint: Int? = null) = iconButton(R.drawable.ic_back, "Back", tint) { finish() }
+
 /** setContentView that keeps the content out from under the title bar, status bar, navigation bar,
  *  camera cutout and keyboard (Android 15+ draws apps edge-to-edge). */
-fun Activity.show(root: View) {
+fun Activity.show(content: View) {
+    val root = if (!hasBack()) content else vbox(
+        LinearLayout(this).apply { addView(backButton()) },
+        content.also { it.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) },
+    )
     val pad = dp(12)
     root.setOnApplyWindowInsetsListener { v, insets ->
         val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
@@ -44,6 +54,27 @@ fun Activity.button(text: String, onClick: () -> Unit) = Button(this).apply {
     this.text = text
     isAllCaps = false
     setOnClickListener { onClick() }
+}
+
+/** A button that is just an icon (res/drawable/ic_*), in the text colour unless `tint` is given. Its
+ *  name shows on long-press and is read out by TalkBack. */
+fun Activity.iconButton(icon: Int, name: String, tint: Int? = null, onClick: () -> Unit) = android.widget.ImageButton(this).apply {
+    setImageResource(icon)
+    setColorFilter(tint ?: textColor())
+    contentDescription = name
+    tooltipText = name
+    val bg = android.util.TypedValue()
+    theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, bg, true)
+    setBackgroundResource(bg.resourceId)
+    minimumWidth = dp(48)
+    minimumHeight = dp(48)
+    setOnClickListener { onClick() }
+}
+
+/** Enabled = full colour, disabled = faded (an icon has no other way to look disabled). */
+fun View.enable(on: Boolean) {
+    isEnabled = on
+    alpha = if (on) 1f else 0.35f
 }
 
 fun Activity.label(text: String = "", size: Float = 14f) = TextView(this).apply {
@@ -210,6 +241,7 @@ fun Activity.header(color: Int, title: String, vararg actions: View) = LinearLay
     orientation = LinearLayout.HORIZONTAL
     gravity = android.view.Gravity.CENTER_VERTICAL
     setBackgroundColor(color)
+    if (hasBack()) addView(backButton(0xFFFFFFFF.toInt()))
     addView(TextView(context).apply {
         text = title
         setTextColor(0xFFFFFFFF.toInt())

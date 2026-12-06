@@ -8,11 +8,10 @@ import android.view.View
 import android.widget.CheckBox
 import android.widget.ScrollView
 
-/** VPN on/off, which apps use it, blocking status, and settings. Phone-only settings apply as they
+/** Which apps use the VPN, blocking status, and settings (VPN on/off is on the main screen). Phone-only settings apply as they
  *  change; the image and video settings go to the server with Save (enabled only when they differ). */
 class VpnActivity : Activity() {
     private val status by lazy { label() }
-    private val vpnBtn by lazy { button("") { Vpn.toggle(this) { refresh() } } }
     private val lockDot by lazy { status("Other apps blocked") }
     /** Whether HTTPS shrinking really works (see httpsState), from the server's STATUS. */
     private val httpsRow by lazy { status("HTTPS shrinking") }
@@ -46,9 +45,18 @@ class VpnActivity : Activity() {
             }
         }
     }
-    private val appsBtn by lazy { button("") { startActivity(Intent(this, AppsActivity::class.java)) } }
+    /** The grid icon and how many apps can use the network. */
+    private val appsBtn by lazy {
+        button("") { startActivity(Intent(this, AppsActivity::class.java)) }.apply {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_apps, 0, 0, 0)
+            compoundDrawableTintList = android.content.res.ColorStateList.valueOf(textColor())
+            compoundDrawablePadding = dp(8)
+            tooltipText = "Apps that can use network"
+            contentDescription = tooltipText
+        }
+    }
     /** Sends the image and video settings; enabled only while they differ from what the server has. */
-    private val saveBtn by lazy { button("Save") { save() } }
+    private val saveBtn by lazy { iconButton(R.drawable.ic_check, "Save") { save() } }
     private var saving = false
     private var fetchingCa = false
 
@@ -87,7 +95,6 @@ class VpnActivity : Activity() {
         }
 
         val header = vbox(
-            vpnBtn,
             lockDot,
             status,
             hbox(button("Android VPN settings") {
@@ -108,6 +115,10 @@ class VpnActivity : Activity() {
             permRow,
             batteryRow,
             auto,
+            hbox(iconButton(R.drawable.ic_export, "Export settings") { exportSettings() },
+                iconButton(R.drawable.ic_import, "Import settings") {
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_IMPORT)
+                }),
             button("Set up again (scan new server QR)") { startActivity(Intent(this, SetupActivity::class.java)) },
             button("Remove server") { confirmRemove() },
         )
@@ -124,7 +135,9 @@ class VpnActivity : Activity() {
 
     // Slider positions; 0 at the end means "no limit" / "as is" / "off" (first for auto-check).
     private companion object {
-        const val VIDEO_DEFAULT = 400
+        const val VIDEO_DEFAULT = SettingsFile.VIDEO_DEFAULT
+        const val REQ_EXPORT = 3
+        const val REQ_IMPORT = 4
         val QUALITIES = (1..9).toList() + (2..20).map { it * 5 } // fine steps at the low end
         val DIMS = listOf(80, 120, 160, 200, 240, 320, 480, 640, 800, 1024, 1280, 1600, 2048, 0)
         val VIDEO = (1..40).map { it * 50 } + 0
@@ -145,7 +158,7 @@ class VpnActivity : Activity() {
     private fun savedKey() = App.I.prefs.getString("proxy_sent", null)
 
     private fun updateSave() {
-        saveBtn.isEnabled = !saving && imageSettings().joinToString(",") != savedKey()
+        saveBtn.enable(!saving && imageSettings().joinToString(",") != savedKey())
     }
 
     /** Save: one small request with the image and video settings. */
@@ -178,10 +191,7 @@ class VpnActivity : Activity() {
         batteryRow.dot(Col.BAD)
         val unrestricted = getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         batteryRow.visibility = if (notifying && !unrestricted) View.VISIBLE else View.GONE
-        appsBtn.text = "Apps that can use network (${Vpn.allowed().size})"
-        val (color, text) = Vpn.state(this)
-        vpnBtn.text = text
-        vpnBtn.dot(color)
+        appsBtn.text = "${Vpn.allowed().size}"
         lockDot.dot(Vpn.lockdown(this)?.let { if (it) Col.OK else Col.BAD })
         lockDot.visibility = if (Vpn.isUp) View.VISIBLE else View.GONE
         val ca = App.I.caInstalled() == true
@@ -226,9 +236,34 @@ class VpnActivity : Activity() {
     @Deprecated("framework Activity API")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        Vpn.onConsent(this, requestCode, resultCode) { refresh() }
         val uri = data?.data
-        if (requestCode == REQ_SAVE_CA && resultCode == RESULT_OK && uri != null) writeCa(uri) { refresh() }
+        if (resultCode != RESULT_OK || uri == null) return
+        when (requestCode) {
+            REQ_SAVE_CA -> writeCa(uri) { refresh() }
+            REQ_EXPORT -> exported?.let { text ->
+                App.I.bg({ contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) } }) { r ->
+                    r.onSuccess { toast("settings exported") }.onFailure { fail(it) }
+                }
+            }
+            REQ_IMPORT -> App.I.bg({
+                SettingsFile.import(this, contentResolver.openInputStream(uri)!!.use { String(it.readBytes()) })
+            }) { r ->
+                r.onSuccess { toast("restored: $it"); recreate() }.onFailure { fail(it) }
+            }
+        }
+    }
+
+    /** The settings file is built first (it asks the server for the bells), then the user picks where it goes. */
+    private var exported: String? = null
+    private fun exportSettings() = App.I.bg({ SettingsFile.export(this) }) { r ->
+        r.onSuccess { text ->
+            exported = text
+            startActivityForResult(
+                Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/toml").putExtra(Intent.EXTRA_TITLE, "svpn-settings.toml"),
+                REQ_EXPORT,
+            )
+        }.onFailure { fail(it) }
     }
 
     private fun confirmRemove() {

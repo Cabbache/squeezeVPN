@@ -25,7 +25,7 @@ class AppsActivity : Activity() {
     private var allowed: Set<String> = emptySet()
     private var decrypt: Set<String> = emptySet()
     private var browsers: Set<String> = emptySet()
-    private lateinit var applyBtn: android.widget.Button
+    private lateinit var applyBtn: View
     private var applying = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -55,7 +55,7 @@ class AppsActivity : Activity() {
             }
         }
         // Android cuts the allowed apps' open connections on every change, so changes wait for Apply
-        applyBtn = button("Apply") {
+        applyBtn = iconButton(R.drawable.ic_check, "Apply") {
             Vpn.setAllowed(allowed)
             Vpn.setDecrypting(decrypt)
             applying = true
@@ -75,7 +75,7 @@ class AppsActivity : Activity() {
         show(vbox(
             label("Apps that can use network", 18f),
             search,
-            hbox(button("Enable all") { setAll(true) }, button("Disable all") { setAll(false) }),
+            hbox(iconButton(R.drawable.ic_select_all, "Enable all") { setAll(true) }, iconButton(R.drawable.ic_select_none, "Disable all") { setAll(false) }),
             ScrollView(this).apply { addView(vbox(*lines.toTypedArray())); layoutParams = weight() },
             applyBtn,
         ))
@@ -112,8 +112,7 @@ class AppsActivity : Activity() {
     }
 
     private fun render() {
-        applyBtn.isEnabled = (allowed != Vpn.allowed() || decrypt != Vpn.decrypting(this)) && !applying
-        applyBtn.text = if (applying) "Applying…" else "Apply"
+        applyBtn.enable((allowed != Vpn.allowed() || decrypt != Vpn.decrypting(this)) && !applying)
         apps.forEachIndexed { i, app -> line(i, app) }
     }
 

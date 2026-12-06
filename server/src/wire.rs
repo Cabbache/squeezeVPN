@@ -31,6 +31,15 @@ pub const T_PING: u8 = 10;
 /// A chat's setting in our app. Body: varint client_id, varint chat, u8 level (0 = notifications on,
 /// 1 = muted, 2 = ignored: no notifications and left out of CHECK). Answered with T_ACK.
 pub const T_MUTE: u8 = 11;
+/// The bells set in our app, by chat id (for the settings file): varint from (position in the list);
+/// answered with T_MUTES_REPLY.
+pub const T_MUTES: u8 = 7;
+/// varint total, varint from, then as many as fit: str chat id, u8 level (1 muted, 2 ignored), varint
+/// chat + 1 (0 = no such chat here yet). The phone asks again from where this stopped.
+pub const T_MUTES_REPLY: u8 = 13;
+/// Like T_MUTE, by chat id (a settings file on a new server, where the chat may not exist yet):
+/// varint client_id, str chat id, u8 level. Answered with T_ACK.
+pub const T_MUTE_ID: u8 = 14;
 /// Is HTTPS shrinking working? Empty body; answered with T_STATUS_REPLY.
 pub const T_STATUS: u8 = 12;
 /// The answer to T_STATUS (types are 5 bits, 0–31, and 16–31 are taken): u8 https on; varints:

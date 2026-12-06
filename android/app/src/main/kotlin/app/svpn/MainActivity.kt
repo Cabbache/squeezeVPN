@@ -76,9 +76,9 @@ class MainActivity : Activity() {
             row(serverDot),
             status,
             tileRow,
-            button("Check for new messages") { check(quiet = false) },
-            hbox(button("VPN & settings") { startActivity(Intent(this, VpnActivity::class.java)) },
-                button("Data usage") { startActivity(Intent(this, UsageActivity::class.java)) }),
+            hbox(iconButton(R.drawable.ic_refresh, "Check for new messages") { check(quiet = false) },
+                iconButton(R.drawable.ic_chart, "Data usage") { startActivity(Intent(this, UsageActivity::class.java)) },
+                iconButton(R.drawable.ic_settings, "VPN & settings") { startActivity(Intent(this, VpnActivity::class.java)) }),
             free,
         ))
     }

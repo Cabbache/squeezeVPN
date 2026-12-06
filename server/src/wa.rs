@@ -143,6 +143,42 @@ fn on_mute(app: &App, ev: &Event) {
     app.mutes.lock().unwrap().set(&jid, until, &app.data);
 }
 
+/// Someone called: a ringing offer, or one that came while we were offline (then it is already missed).
+/// Chats are kept by LID, so a caller known by phone number is looked up.
+async fn on_call(app: Arc<App>, ev: Arc<Event>, client: Arc<Client>) {
+    use whatsapp_rust::wacore::types::call::CallAction;
+    let (id, from, group, text, name, ts) = match &*ev {
+        Event::IncomingCall(c) => match &c.action {
+            CallAction::Offer { call_id, group_jid, is_video, .. } if !c.offline => {
+                let text = if *is_video { "📹 Video call" } else { "📞 Voice call" };
+                (call_id.clone(), c.from.to_non_ad(), group_jid.clone(), text, c.notify.clone(), c.timestamp)
+            }
+            _ => return,
+        },
+        Event::MissedCall(m) => (m.call_id.clone(), m.from.to_non_ad(), None, "📞 Missed call", None, Some(m.timestamp)),
+        _ => return,
+    };
+    let caller = if from.is_lid() {
+        from.to_string()
+    } else {
+        match client.get_lid_pn_entry(&from).await {
+            Ok(Some(e)) => format!("{}@lid", e.lid),
+            _ => from.to_string(),
+        }
+    };
+    let caller_name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| caller.split('@').next().unwrap_or("").to_owned());
+    let (jid, chat_name) = match &group {
+        Some(g) => (g.to_string(), g.user.to_string()),
+        None => (caller.clone(), caller_name.clone()),
+    };
+    let ts = ts.map_or_else(crate::app::now, |t| t.timestamp());
+    let call = crate::notify::Call {
+        service: SERVICE_WHATSAPP, id, jid: &jid, chat_name: &chat_name, sender: &caller, sender_name: &caller_name,
+        is_group: group.is_some(), ts, text,
+    };
+    crate::notify::call_arrived(&app, &call);
+}
+
 /// Runs the WhatsApp client until the process exits. Failures only affect messaging.
 pub async fn run(app: Arc<App>) -> Result<()> {
     client(app, false).await
@@ -156,7 +192,7 @@ pub async fn link(app: Arc<App>) -> Result<()> {
 
 async fn client(app: Arc<App>, link_only: bool) -> Result<()> {
     let store = SqliteStore::open(app.data.join("wa.db").to_string_lossy().as_ref()).await.map_err(|e| anyhow!("{e:?}"))?;
-    let (a1, a2, a3, a4, a5) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
+    let (a1, a2, a3, a4, a5, a6) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
     let connected = Arc::new(tokio::sync::Notify::new());
     let qr_shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (c2, q1, q2) = (connected.clone(), qr_shown.clone(), qr_shown.clone());
@@ -195,6 +231,7 @@ async fn client(app: Arc<App>, link_only: bool) -> Result<()> {
             on_mute(&a5, &ev);
             async {}
         })
+        .on_event_for(&[EventKind::IncomingCall, EventKind::MissedCall], move |ev, c| on_call(a6.clone(), ev, c))
         .build()
         .await
         .map_err(|e| anyhow!("{e:?}"))?;

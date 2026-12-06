@@ -195,6 +195,17 @@ impl App {
             T_MEDIA => self.media(&mut b).await,
             T_PROXY_CFG => self.proxy_cfg(&mut b),
             T_MUTE => self.mute(&mut b),
+            T_MUTE_ID => {
+                let client_id = get_uv(&mut b)?;
+                let jid = get_str(&mut b)?;
+                let level = get_u8(&mut b)?;
+                self.mutes.lock().unwrap().set_app(&jid, level, &self.data);
+                log::info!("chat by id: {}", ["notifications on", "notifications off", "ignored"][level.min(2) as usize]);
+                let mut r = vec![hdr(T_ACK, CODEC_RAW)];
+                put_uv(&mut r, client_id);
+                Ok(vec![r])
+            }
+            T_MUTES => self.mutes_list(&mut b),
             T_CA => {
                 let der = self.ca.get().ok_or_else(|| anyhow!("no CA"))?;
                 Ok(vec![[&[hdr(T_CA_CERT, CODEC_RAW)][..], der].concat()])
@@ -233,7 +244,11 @@ impl App {
         let dict_id = get_uv(b)?;
         let since = get_uv(b)?;
         let known = get_uv(b)? as usize;
-        let ignored = self.mutes.lock().unwrap().ignored(); // before the store lock: never hold both
+        // before the store lock: never hold both
+        let (ignored, levels) = {
+            let m = self.mutes.lock().unwrap();
+            (m.ignored(), m.app_levels().into_iter().collect::<std::collections::HashMap<_, _>>())
+        };
         let st = self.store.lock().unwrap();
         let Some(synced) = st.dict(dict_id) else { return Ok(err(ERR_UNKNOWN_DICT, dict_id)) };
         let known = known.min(st.chats.len());
@@ -251,10 +266,38 @@ impl App {
                 body.push(st.chats[chat].service());
             }
         }
+        // the bells set in our app, so the phone shows the server's (older phones stop before this)
+        let bells: Vec<(usize, u8)> = st.chats.iter().enumerate().filter_map(|(i, c)| levels.get(&c.jid).map(|&l| (i, l))).collect();
+        put_uv(&mut body, bells.len() as u64);
+        for (i, l) in bells {
+            put_uv(&mut body, i as u64);
+            body.push(l);
+        }
         let (codec, payload) = pack(&body, &build_dict(synced, &st.names_table(known)));
         let mut out = vec![hdr(T_SUMMARY, codec)];
         out.extend_from_slice(&payload);
         Ok(vec![out])
+    }
+
+    /// T_MUTES: the bells by chat id, from `from`, as many as fit one packet.
+    fn mutes_list(&self, b: &mut &[u8]) -> Result<Vec<Vec<u8>>> {
+        let from = get_uv(b)? as usize;
+        let levels = self.mutes.lock().unwrap().app_levels();
+        let st = self.store.lock().unwrap();
+        let mut r = vec![hdr(T_MUTES_REPLY, CODEC_RAW)];
+        put_uv(&mut r, levels.len() as u64);
+        put_uv(&mut r, from as u64);
+        for (jid, level) in levels.iter().skip(from) {
+            let mut e = Vec::new();
+            put_bytes(&mut e, jid.as_bytes());
+            e.push(*level);
+            put_uv(&mut e, st.chats.iter().position(|c| &c.jid == jid).map_or(0, |i| i as u64 + 1));
+            if r.len() + e.len() + PACKET_OVERHEAD + 2 > MAX_PACKET {
+                break;
+            }
+            r.extend(e);
+        }
+        Ok(vec![r])
     }
 
     fn fetch(&self, b: &mut &[u8]) -> Result<Vec<Vec<u8>>> {
