@@ -483,6 +483,8 @@ class App : Application() {
         val sites: List<SiteUse>,
         /** Per app (its uid's low 16 bits): its biggest sites and their bytes. Empty from an older server. */
         val appSites: Map<Int, List<Pair<String, Long>>> = emptyMap(),
+        /** Per app: what shrinking saved. Empty from an older server. */
+        val appSaved: Map<Int, Long> = emptyMap(),
     ) {
         val saved get() = (imgBefore - imgAfter).coerceAtLeast(0) + (waBefore - waAfter).coerceAtLeast(0)
     }
@@ -510,7 +512,8 @@ class App : Application() {
                             }
                             SiteUse(name, streams, kinds)
                         }
-                        u = Usage(t[0], t[1], t[2], t[3], t[4], t[5], sites, AppUsage.parseAppSites(rd))
+                        val appSites = AppUsage.parseAppSites(rd)
+                        u = Usage(t[0], t[1], t[2], t[3], t[4], t[5], sites, appSites, AppUsage.parseAppSaved(rd))
                     }
                 }) return u!!
         }

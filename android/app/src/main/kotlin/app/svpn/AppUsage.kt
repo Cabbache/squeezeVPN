@@ -77,6 +77,15 @@ object AppUsage {
     fun sitesOf(uid: Int, appSites: Map<Int, List<Pair<String, Long>>>) =
         if (uid < 0) emptyList() else appSites[uid and 0xFFFF].orEmpty()
 
+    /** What shrinking saved per app (after the per-app sites); empty from an older server. */
+    fun parseAppSaved(rd: Rd): Map<Int, Long> {
+        if (rd.eof()) return emptyMap()
+        return (0 until rd.uv()).associate { rd.uv().toInt() to rd.uv() }
+    }
+
+    /** What shrinking saved for a phone app (matched like [sitesOf]). */
+    fun savedOf(uid: Int, appSaved: Map<Int, Long>) = if (uid < 0) 0L else appSaved[uid and 0xFFFF] ?: 0L
+
     /** The app's name and icon for a uid; several apps sharing one uid show as "Name +2". */
     fun label(ctx: Context, uid: Int): Pair<String, Drawable?> {
         if (uid == UNKNOWN) return "DNS / system" to null

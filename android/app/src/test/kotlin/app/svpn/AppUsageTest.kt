@@ -40,4 +40,15 @@ class AppUsageTest {
         // an older server sends nothing after the sites
         assertEquals(emptyMap<Int, List<Pair<String, Long>>>(), AppUsage.parseAppSites(Rd(ByteArray(0))))
     }
+
+    @Test
+    fun savedPerApp() {
+        val m = AppUsage.parseAppSaved(Rd(Buf().uv(2).uv(10123).uv(3_000_000).uv(0x69CB).uv(40).toBytes()))
+        assertEquals(3_000_000L, AppUsage.savedOf(10123, m))
+        assertEquals(40L, AppUsage.savedOf(1010123, m)) // work profile: low 16 bits
+        assertEquals(0L, AppUsage.savedOf(10200, m))
+        assertEquals(0L, AppUsage.savedOf(AppUsage.UNKNOWN, m))
+        // an older server sends nothing after the per-app sites
+        assertEquals(emptyMap<Int, Long>(), AppUsage.parseAppSaved(Rd(ByteArray(0))))
+    }
 }

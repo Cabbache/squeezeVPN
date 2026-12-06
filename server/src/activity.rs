@@ -98,8 +98,10 @@ pub fn load(data: &Path) {
     let path = data.join("stats.bin");
     if let Ok(b) = std::fs::read(&path) {
         let mut rest = TOTALS.decode(&b);
-        if let Ok(sites) = decode_sites(&mut rest) {
-            SITES.lock().unwrap().sites = sites;
+        if let Ok((sites, app_saved)) = decode_sites(&mut rest) {
+            let mut s = SITES.lock().unwrap();
+            s.sites = sites;
+            s.app_saved = app_saved;
         }
     }
     let _ = STATS_FILE.set(path);
@@ -231,6 +233,8 @@ impl Site {
 #[derive(Default)]
 struct Sites {
     sites: HashMap<String, Site>,
+    /// What shrinking saved per app (by its uid's low 16 bits), over all sites.
+    app_saved: HashMap<u16, u64>,
     /// this minute, for the log line: (site, kind) -> bytes
     minute: HashMap<(String, Kind), u64>,
 }
@@ -271,7 +275,11 @@ pub fn add_app(app: u16, host: &str, kind: Kind, bytes: u64, saved: u64) {
             *s.apps.entry(app).or_default() += bytes;
         }
     });
-    *SITES.lock().unwrap().minute.entry((name, kind)).or_default() += bytes;
+    let mut s = SITES.lock().unwrap();
+    *s.minute.entry((name, kind)).or_default() += bytes;
+    if app != 0 && saved > 0 {
+        *s.app_saved.entry(app).or_default() += saved;
+    }
 }
 
 /// The phone opened a connection (TCP) or flow (UDP) to `host`.
@@ -284,7 +292,8 @@ const APP_SITES: usize = 15;
 
 /// Totals and the `limit` biggest sites, as varints (the T_USAGE_REPLY body and `data/stats.bin`),
 /// then per app (by its uid's low 16 bits) its biggest sites: varint apps; per app: varint app,
-/// varint n, n × (str site, varint bytes). Older readers stop before that part.
+/// varint n, n × (str site, varint bytes); then what shrinking saved per app: varint m,
+/// m × (varint app, varint saved). Older readers stop before the parts they don't know.
 pub fn usage(limit: usize) -> Vec<u8> {
     usage_with(limit, APP_SITES)
 }
@@ -326,10 +335,16 @@ pub fn usage_with(limit: usize, app_sites: usize) -> Vec<u8> {
             put_uv(&mut b, bytes);
         }
     }
+    put_uv(&mut b, s.app_saved.len() as u64);
+    for (&app, &saved) in &s.app_saved {
+        put_uv(&mut b, app as u64);
+        put_uv(&mut b, saved);
+    }
     b
 }
 
-fn decode_sites(b: &mut &[u8]) -> anyhow::Result<HashMap<String, Site>> {
+/// Sites, and what shrinking saved per app.
+fn decode_sites(b: &mut &[u8]) -> anyhow::Result<(HashMap<String, Site>, HashMap<u16, u64>)> {
     use crate::wire::{get_bytes, get_u8, get_uv};
     let mut out = HashMap::new();
     for _ in 0..get_uv(b)? {
@@ -358,7 +373,13 @@ fn decode_sites(b: &mut &[u8]) -> anyhow::Result<HashMap<String, Site>> {
             }
         }
     }
-    Ok(out)
+    let mut app_saved = HashMap::new();
+    if !b.is_empty() {
+        for _ in 0..get_uv(b)? {
+            app_saved.insert(get_uv(b)? as u16, get_uv(b)?);
+        }
+    }
+    Ok((out, app_saved))
 }
 
 /// Tests that read the shared usage numbers hold this, so a test's reset can't clear another's sites.
@@ -369,6 +390,7 @@ pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_
 pub fn reset() {
     let mut s = SITES.lock().unwrap();
     s.sites.clear();
+    s.app_saved.clear();
     s.minute.clear();
     TOTALS.reset();
 }
@@ -604,9 +626,12 @@ mod tests {
         add_app(10123, "cdn.app-usage-test.org", Kind::Scripts, 7000, 0);
         add_app(10123, "app-usage-test.org", Kind::Pages, 1000, 0);
         add_app(10200, "app-usage-test.org", Kind::Data, 50, 0);
+        add_app(10777, "img.app-usage-test.org", Kind::Images, 200, 800);
+        add_app(10777, "img.app-usage-test.org", Kind::Images, 100, 400);
         let b = usage(usize::MAX);
         let mut rest = Totals::default().decode(&b);
-        let sites = decode_sites(&mut rest).unwrap();
+        let (sites, app_saved) = decode_sites(&mut rest).unwrap();
+        assert_eq!(app_saved[&10777], 1200, "per-app savings survive a restart");
         let t = &sites["usage-test.org"];
         assert_eq!((t.bytes[Kind::Video as usize], t.saved[Kind::Images as usize], t.streams), (5 << 20, 3 << 20, 1));
         let a = &sites["app-usage-test.org"].apps;
@@ -621,12 +646,13 @@ mod tests {
         old.push(Kind::Pages as u8);
         crate::wire::put_uv(&mut old, 100);
         crate::wire::put_uv(&mut old, 0);
-        let old_sites = decode_sites(&mut &old[..]).unwrap();
+        let (old_sites, old_saved) = decode_sites(&mut &old[..]).unwrap();
+        assert!(old_saved.is_empty());
         assert_eq!((old_sites["old.example"].streams, old_sites["old.example"].apps.len()), (3, 0));
         // ranked: the limit keeps the biggest
         let one = usage(1);
         let mut top = Totals::default().decode(&one);
-        let top = decode_sites(&mut top).unwrap();
+        let top = decode_sites(&mut top).unwrap().0;
         assert_eq!(top.len(), 1);
         assert!(top.values().next().unwrap().total() >= t.total());
     }

@@ -30,13 +30,15 @@ class UsageActivity : Activity() {
     private lateinit var sitesTab: android.widget.Button
     private var showApps = true
     private var serverUsage: App.Usage? = null
+    /** Apps (uids) whose sites are shown under them. */
+    private val expanded = mutableSetOf<Int>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sites = ListAdapter(this, emptyList()) { row(it) }
         list = ListView(this).apply {
             layoutParams = weight()
-            setOnItemClickListener { _, _, i, _ -> if (showApps) showSitesOf(apps[i].first) }
+            setOnItemClickListener { _, _, i, _ -> if (showApps) toggle(apps[i].first) }
         }
         appsTab = button("Apps") { showApps = true; render() }
         sitesTab = button("Sites") { showApps = false; render() }
@@ -86,35 +88,50 @@ class UsageActivity : Activity() {
         sites.notifyDataSetChanged()
     }
 
-    /** The sites an app used (from the server, which learns the app from the phone's source address). */
-    private fun showSitesOf(uid: Int) {
-        val (name, icon) = AppUsage.label(this, uid)
-        val list = AppUsage.sitesOf(uid, serverUsage?.appSites.orEmpty())
-        val text = if (list.isEmpty()) "No sites known for this app yet (they're counted since this update)."
-            else list.joinToString("\n") { (site, bytes) -> "$site   ${fmtBytes(bytes)}" }
-        AlertDialog.Builder(this).setTitle(name).setIcon(icon)
-            .setMessage(text)
-            .setPositiveButton("OK", null).show()
+    /** Tapping an app shows its sites under it; tapping again hides them. */
+    private fun toggle(uid: Int) {
+        if (!expanded.remove(uid)) expanded += uid
+        appsAdapter.notifyDataSetChanged()
     }
 
     /** icon | App name
-     *       | ↓ 12.0 MB  ↑ 1.1 MB */
+     *       | ↓ 12.0 MB  ↑ 1.1 MB
+     *       | saved 3.4 MB · 15.4 MB without shrinking   (green, only if something was saved)
+     *       |   example.com   6.3 MB                     (its sites, when expanded) */
     private fun appRow(a: Triple<Int, Long, Long>): android.view.View {
         val (name, icon) = AppUsage.label(this, a.first)
+        val saved = AppUsage.savedOf(a.first, serverUsage?.appSaved.orEmpty())
         val text = label(size = 16f).apply {
             val b = SpannableStringBuilder(name)
             b.setSpan(StyleSpan(android.graphics.Typeface.BOLD), 0, b.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             val k0 = b.length
             b.append("\n↓ ${fmtBytes(a.second)}   ↑ ${fmtBytes(a.third)}")
-            b.setSpan(RelativeSizeSpan(0.85f), k0, b.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             b.setSpan(ForegroundColorSpan(0xFF9E9E9E.toInt()), k0, b.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (saved > 0) {
+                val s0 = b.length
+                b.append("\nsaved ${fmtBytes(saved)} · ${fmtBytes(a.second + saved)} without shrinking")
+                b.setSpan(ForegroundColorSpan(Col.OK), s0, b.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            b.setSpan(RelativeSizeSpan(0.85f), k0, b.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             this.text = b
         }
-        return android.widget.LinearLayout(this).apply {
+        val row = android.widget.LinearLayout(this).apply {
             gravity = android.view.Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(4), dp(4), dp(4))
             addView(android.widget.ImageView(context).apply { setImageDrawable(icon) }, android.widget.LinearLayout.LayoutParams(dp(36), dp(36)))
             addView(text, android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(10) })
+        }
+        return android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            addView(row)
+            if (a.first in expanded) addView(label(size = 14f).apply {
+                // from the server, which learns the app from the phone's source address
+                val list = AppUsage.sitesOf(a.first, serverUsage?.appSites.orEmpty())
+                this.text = if (list.isEmpty()) "No sites known for this app yet"
+                    else list.joinToString("\n") { (site, bytes) -> "$site   ${fmtBytes(bytes)}" }
+                setTextColor(0xFF9E9E9E.toInt())
+                setPadding(dp(46), dp(4), 0, dp(4))
+            })
         }
     }
 
